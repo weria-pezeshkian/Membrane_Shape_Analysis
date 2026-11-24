@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import networkx as nx
 import numpy as np
 from MDAnalysis.lib.distances import distance_array
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 
 def _split_score(sizes: list[int], total: int, min_balance: float) -> float:
@@ -21,6 +22,39 @@ def _split_score(sizes: list[int], total: int, min_balance: float) -> float:
     return (n0 + n1) / total
 
 
+def _minimum_spanning_edges(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Minimum spanning forest of a dense symmetric distance matrix, built with Prim's algorithm.
+
+    Returns (source, target, weight) arrays, one entry per forest edge.
+    Zero entries count as non-edges. Memory use is O(N) on top of `matrix`.
+    """
+    n = matrix.shape[0]
+    remaining = np.arange(1, n)
+    nearest = np.full(n - 1, np.inf)
+    parent = np.full(n - 1, -1)
+    source: list[int] = []
+    target: list[int] = []
+    weight: list[float] = []
+    current = 0
+    while remaining.size:
+        row = matrix[current, remaining]
+        closer = (row > 0) & (row < nearest)
+        nearest[closer] = row[closer]
+        parent[closer] = current
+        k = int(np.argmin(nearest))
+        # parent -1 means no positive-distance edge reaches the tree, so this atom starts a new tree.
+        if parent[k] >= 0:
+            source.append(int(parent[k]))
+            target.append(int(remaining[k]))
+            weight.append(float(nearest[k]))
+        current = int(remaining[k])
+        # Moves the last entry into slot k and shrinks all three arrays by one.
+        last = remaining.size - 1
+        remaining[k], nearest[k], parent[k] = remaining[last], nearest[last], parent[last]
+        remaining, nearest, parent = remaining[:last], nearest[:last], parent[:last]
+    return np.array(source, dtype=int), np.array(target, dtype=int), np.array(weight, dtype=float)
+
+
 def get_components(
     matrix: np.ndarray,
     low_percentile: float = 0.01,
@@ -32,10 +66,15 @@ def get_components(
 
     Scans distance-percentile cutoffs (log-spaced, `n_steps` steps from
     `low_percentile` to `high_percentile`); at each cutoff, atoms within
-    that distance of each other form a graph, and its connected components
-    are a candidate split, scored by `_split_score`. Returns the two
-    largest components of the best-scoring cutoff and that cutoff's actual
-    distance value.
+    that distance of each other are connected, and the resulting connected
+    components are a candidate split, scored by `_split_score`. Returns the
+    two largest components of the best-scoring cutoff and that cutoff's
+    actual distance value.
+
+    The components at each cutoff are those of the minimum spanning forest
+    restricted to edges at or below the cutoff, which equal the components
+    of the full within-cutoff graph. The scan stops at the first cutoff
+    with at most two components.
 
     Raises ValueError if no cutoff yields a split meeting `min_balance`.
 
@@ -47,28 +86,37 @@ def get_components(
     rather than a single offline cutoff optimization.
     """
     total = matrix.shape[0]
+    cutoffs = np.percentile(matrix, np.geomspace(low_percentile, high_percentile, n_steps))
+    source, target, weight = _minimum_spanning_edges(matrix)
     best_score = -1.0
-    best_components = None
-    best_cutoff = None
+    best_labels: np.ndarray | None = None
+    best_order: np.ndarray | None = None
+    best_cutoff: float | None = None
 
-    for p in np.geomspace(low_percentile, high_percentile, n_steps):
-        dist_cutoff = np.percentile(matrix, p)
-        adj_matrix = np.where(matrix > dist_cutoff, 0, matrix)
-        G = nx.from_numpy_array(adj_matrix)
-        components = sorted(nx.connected_components(G), key=len, reverse=True)
-        score = _split_score([len(c) for c in components], total, min_balance)
+    for dist_cutoff in cutoffs:
+        keep = weight <= dist_cutoff
+        forest = coo_matrix((np.ones(int(keep.sum())), (source[keep], target[keep])), shape=(total, total))
+        n_components, labels = connected_components(forest, directed=False)
+        sizes = np.bincount(labels, minlength=n_components)
+        # Labels are numbered by each component's lowest atom index, so the stable sort breaks size ties by that index.
+        order = np.argsort(-sizes, kind="stable")
+        score = _split_score(sizes[order].tolist(), total, min_balance)
         if score > best_score:
             best_score = score
-            best_components = components[:2]
-            best_cutoff = dist_cutoff
+            best_labels = labels
+            best_order = order
+            best_cutoff = float(dist_cutoff)
+        # Components only merge as the cutoff grows, so from here on every cutoff scores the same or -1.
+        if n_components <= 2:
+            break
 
-    if best_components is None or len(best_components) < 2:
+    if best_labels is None or best_order is None or best_cutoff is None:
         raise ValueError(
             "Could not find a 2-component split of the selection meeting "
             f"min_balance={min_balance} across percentiles "
             f"{low_percentile}-{high_percentile}."
         )
-    assert best_cutoff is not None
+    best_components = [set(np.flatnonzero(best_labels == label).tolist()) for label in best_order[:2]]
     return best_components, best_cutoff
 
 

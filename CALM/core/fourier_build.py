@@ -19,6 +19,7 @@ from scipy.spatial import ConvexHull, cKDTree
 from ..core import argument_parser as arg_helper
 from ..core.curvature import nearest_surface_intersection, surface_normal
 from ..core.fourier_core import (
+    Fourier_Point_Evaluator,
     Fourier_Series_Function,
     average_coefficients,
     get_fourier_modes,
@@ -322,21 +323,27 @@ def _assign_tmd_atoms_to_leaflets(
     hole; which grid cells actually end up marked hole because of one is
     decided per-cell, downstream, in `_classify_hole_cells` - not filtered
     out here.
+
+    The per-atom normals and root searches evaluate both surfaces through
+    `Fourier_Point_Evaluator`, which gives the same bits as
+    `Fourier_Series_Function` at these scalar points.
     """
     atoms = universe.select_atoms(center_selection)
     t_max_base = float(np.nanmax(np.abs(fourier_upper.Z(X, Y) - fourier_lower.Z(X, Y)))) * 2
+    point_upper = Fourier_Point_Evaluator(fourier_upper)
+    point_lower = Fourier_Point_Evaluator(fourier_lower)
 
     upper_xy: list[tuple[float, float]] = []
     lower_xy: list[tuple[float, float]] = []
     for pos in atoms.positions:
         ax, ay, az = float(pos[0]), float(pos[1]), float(pos[2])
-        n_upper = surface_normal(fourier_upper, ax, ay)
-        n_lower = surface_normal(fourier_lower, ax, ay)
+        n_upper = surface_normal(point_upper, ax, ay)
+        n_lower = surface_normal(point_lower, ax, ay)
         l_upper = nearest_surface_intersection(
-            fourier_upper, ax, ay, az, n_upper[0], n_upper[1], n_upper[2], Lx, Ly, t_max_base,
+            point_upper, ax, ay, az, n_upper[0], n_upper[1], n_upper[2], Lx, Ly, t_max_base,
         )
         l_lower = nearest_surface_intersection(
-            fourier_lower, ax, ay, az, n_lower[0], n_lower[1], n_lower[2], Lx, Ly, t_max_base,
+            point_lower, ax, ay, az, n_lower[0], n_lower[1], n_lower[2], Lx, Ly, t_max_base,
         )
 
         if l_upper is None and l_lower is None:

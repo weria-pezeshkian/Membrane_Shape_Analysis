@@ -2,13 +2,15 @@
 
 Covers:
 - _split_score: balance gate + coverage-maximization scoring
-- get_components: robustness to a bridging atom connecting two leaflets
+- get_components: robustness to a bridging atom connecting two leaflets,
+  agreement with a full-graph scan of every cutoff, size-tie ordering
 - track_components / _label_by_z: frame-to-frame leaflet tracking
 - apply_margin_filter: inter-leaflet decisiveness check
 """
 
 from __future__ import annotations
 
+import networkx as nx
 import numpy as np
 import pytest
 
@@ -59,6 +61,64 @@ def test_get_components_excludes_a_bridging_atom_between_two_leaflets() -> None:
 
     bridge_idx = 20
     assert not any(bridge_idx in c for c in components)  # bridge excluded from both
+
+
+def _full_graph_scan(matrix: np.ndarray, min_balance: float) -> tuple[list[set[int]], float]:
+    """Reference for get_components: builds the full within-cutoff graph at all 40 default cutoffs."""
+    total = matrix.shape[0]
+    best_score = -1.0
+    best_components: list[set[int]] = []
+    best_cutoff = float("nan")
+    for p in np.geomspace(0.01, 50.0, 40):
+        dist_cutoff = float(np.percentile(matrix, p))
+        graph = nx.from_numpy_array(np.where(matrix > dist_cutoff, 0, matrix))
+        components = sorted(nx.connected_components(graph), key=len, reverse=True)
+        score = _split_score([len(c) for c in components], total, min_balance)
+        if score > best_score:
+            best_score = score
+            best_components = components[:2]
+            best_cutoff = dist_cutoff
+    return best_components, best_cutoff
+
+
+def _noisy_bilayer(seed: int, hole: bool) -> np.ndarray:
+    """Two 12x12 jittered-grid leaflets 40 apart plus 3 mid-plane atoms; `hole` empties a disc of the lower leaflet."""
+    rng = np.random.default_rng(seed)
+    gx, gy = np.meshgrid(np.arange(12) * 8.0, np.arange(12) * 8.0)
+    grid = np.column_stack([gx.ravel(), gy.ravel()])
+    upper = np.column_stack([grid + rng.normal(0, 1.5, grid.shape), rng.normal(20.0, 1.5, len(grid))])
+    lower = np.column_stack([grid + rng.normal(0, 1.5, grid.shape), rng.normal(-20.0, 1.5, len(grid))])
+    if hole:
+        lower = lower[np.linalg.norm(lower[:, :2] - 44.0, axis=1) > 25.0]
+    middle = np.column_stack([rng.uniform(0, 88, (3, 2)), rng.normal(0, 2.0, 3)])
+    return np.vstack([upper, lower, middle])
+
+
+@pytest.mark.parametrize(("seed", "hole"), [(0, False), (1, True), (2, False), (3, True)])
+def test_get_components_matches_a_full_graph_scan_of_every_cutoff(seed: int, hole: bool) -> None:
+    matrix = _pairwise_distances(_noisy_bilayer(seed, hole))
+
+    components, cutoff = get_components(matrix, min_balance=0.6)
+    expected_components, expected_cutoff = _full_graph_scan(matrix, min_balance=0.6)
+
+    assert components == expected_components
+    assert cutoff == expected_cutoff
+
+
+def test_get_components_breaks_size_ties_by_lowest_atom_index() -> None:
+    # Clusters A (6 atoms), C (4) and B (4), in that index order. A and B merge
+    # first into a 10:4 split below min_balance, so the best split is [6, 4, 4]
+    # and the returned second component is C, which holds the lower indices.
+    rng = np.random.default_rng(0)
+    cluster_a = rng.normal(loc=[0, 0, 0], scale=0.5, size=(6, 3))
+    cluster_c = rng.normal(loc=[0, 55, 0], scale=0.5, size=(4, 3))
+    cluster_b = rng.normal(loc=[30, 0, 0], scale=0.5, size=(4, 3))
+    matrix = _pairwise_distances(np.vstack([cluster_a, cluster_c, cluster_b]))
+
+    components, cutoff = get_components(matrix, min_balance=0.6)
+
+    assert components == [set(range(6)), set(range(6, 10))]
+    assert (components, cutoff) == _full_graph_scan(matrix, min_balance=0.6)
 
 
 def test_get_components_raises_for_a_single_atom_selection() -> None:

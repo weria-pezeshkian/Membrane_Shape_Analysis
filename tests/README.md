@@ -8,7 +8,8 @@ pytest
 ## Coverage
 
 - `test_fourier_core.py` - `Fourier_Series_Function` (representation,
-  derivatives) and `get_fourier_modes`.
+  derivatives), `Fourier_Point_Evaluator` (bit-for-bit agreement with it)
+  and `get_fourier_modes`.
 - `test_fourier_fit.py` - `fit_coefficients`: coefficient recovery,
   regularization, and its underdetermined/low-redundancy/oversampling
   diagnostics.

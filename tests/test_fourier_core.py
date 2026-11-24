@@ -1,4 +1,4 @@
-"""Characterization tests for Fourier_Series_Function (representation + evaluation only)."""
+"""Characterization tests for Fourier_Series_Function (representation + evaluation only) and Fourier_Point_Evaluator."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import pytest
 
 from CALM.core.fourier_core import (
     DEFAULT_GRIDSIZE,
+    Fourier_Point_Evaluator,
     Fourier_Series_Function,
     average_coefficients,
     get_fourier_modes,
@@ -70,6 +71,24 @@ def test_second_derivatives_match_finite_difference(seed: int) -> None:
     assert np.allclose(f.Zxx(x, y), zxx_fd, atol=1e-3, rtol=1e-3)
     assert np.allclose(f.Zyy(x, y), zyy_fd, atol=1e-3, rtol=1e-3)
     assert np.allclose(f.Zxy(x, y), zxy_fd, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("Lx", "Ly", "Nx", "Ny"),
+    [(np.float32(195.21103), np.float32(195.21103), 3, 3), (np.float32(180.5), np.float32(201.25), 9, 7), (150.0, 160.0, 4, 6)],
+)
+def test_point_evaluator_matches_fourier_series_function_bit_for_bit(Lx: float, Ly: float, Nx: int, Ny: int) -> None:
+    # float32 Lx/Ly gives a float32 q0, the case a box from MDAnalysis produces.
+    rng = np.random.default_rng(Nx * 10 + Ny)
+    f = Fourier_Series_Function(Lx, Ly, Nx, Ny)
+    f.setAnm(rng.normal(0.0, 2.0, size=f.Anm.shape))
+    point = Fourier_Point_Evaluator(f)
+
+    for x, y in rng.uniform(-20.0, 220.0, size=(200, 2)):
+        xa, ya = np.asarray(float(x)), np.asarray(float(y))
+        assert point.Z(xa, ya) == float(f.Z(xa, ya))
+        assert point.Zx(xa, ya) == float(f.Zx(xa, ya))
+        assert point.Zy(xa, ya) == float(f.Zy(xa, ya))
 
 
 def test_average_coefficients() -> None:

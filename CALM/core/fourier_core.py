@@ -166,6 +166,42 @@ class Fourier_Series_Function:
         return gxy
 
 
+class Fourier_Point_Evaluator:
+    """Z, Zx and Zy of a Fourier_Series_Function at one (x, y) point, all modes evaluated in one array operation.
+
+    Each mode's term uses the same operand dtypes and operation order as the
+    matching Fourier_Series_Function method, and the terms are summed in
+    order from 0.0 in the same (i, j) sequence, so float64 scalar inputs
+    give bit-identical results. Returns Python floats.
+    """
+
+    def __init__(self, surface: Fourier_Series_Function) -> None:
+        modes = [(i, j) for i in range(-surface.Nx, surface.Nx + 1) for j in range(-surface.Ny, surface.Ny + 1)]
+        anm = [surface.Anm[i + surface.Nx, j + surface.Ny] for i, j in modes]
+        # Built from scalar products so each factor keeps the dtype the per-mode loop gives it (q0 is float32 for a float32 box).
+        self.q_i = np.array([surface.q0 * i for i, _ in modes])
+        self.p_j = np.array([surface.p0 * j for _, j in modes])
+        self.a = np.array(anm)
+        self.a_x = np.array([a * surface.q0 * i for a, (i, _) in zip(anm, modes, strict=True)])
+        self.a_y = np.array([a * surface.p0 * j for a, (_, j) in zip(anm, modes, strict=True)])
+
+    def _phase(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        return self.q_i * x + self.p_j * y
+
+    def Z(self, x: np.ndarray, y: np.ndarray) -> float:
+        phase = self._phase(x, y)
+        # cumsum adds the terms one after another, as the per-mode loop does.
+        return 0.0 + float(np.cumsum(self.a * (np.cos(phase) + np.sin(phase)))[-1])
+
+    def Zx(self, x: np.ndarray, y: np.ndarray) -> float:
+        phase = self._phase(x, y)
+        return 0.0 + float(np.cumsum(self.a_x * (np.cos(phase) - np.sin(phase)))[-1])
+
+    def Zy(self, x: np.ndarray, y: np.ndarray) -> float:
+        phase = self._phase(x, y)
+        return 0.0 + float(np.cumsum(self.a_y * (np.cos(phase) - np.sin(phase)))[-1])
+
+
 def average_coefficients(coff1: np.ndarray, coff2: np.ndarray) -> np.ndarray:
     """Combine two leaflets' Anm coefficients into a middle-surface Anm."""
     return 0.5 * (coff1 + coff2)
