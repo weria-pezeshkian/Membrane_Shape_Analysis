@@ -91,6 +91,22 @@ def test_point_evaluator_matches_fourier_series_function_bit_for_bit(Lx: float, 
         assert point.Zy(xa, ya) == float(f.Zy(xa, ya))
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_derivatives_match_the_five_separate_methods_bit_for_bit(dtype: type) -> None:
+    rng = np.random.default_rng(11)
+    f = Fourier_Series_Function(dtype(150.0), dtype(130.0), 4, 3)
+    f.setAnm(rng.normal(0.0, 3.0, size=f.Anm.shape).astype(dtype))
+    X = rng.uniform(0.0, 150.0, size=(20, 20)).astype(dtype)
+    Y = rng.uniform(0.0, 130.0, size=(20, 20)).astype(dtype)
+
+    combined = f.derivatives(X, Y)
+    separate = (f.Zx(X, Y), f.Zy(X, Y), f.Zxx(X, Y), f.Zyy(X, Y), f.Zxy(X, Y))
+
+    for got, expected in zip(combined, separate, strict=True):
+        assert got.dtype == expected.dtype
+        assert np.array_equal(got, expected)
+
+
 def test_average_coefficients() -> None:
     a = np.ones((5, 5))
     b = np.zeros((5, 5))

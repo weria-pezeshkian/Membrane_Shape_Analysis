@@ -6,25 +6,37 @@ import numpy as np
 from scipy.interpolate import RectBivariateSpline
 from scipy.optimize import brentq
 
+from .fourier_core import Fourier_Series_Function
+
+
+def _unit_tangents(vecs: np.ndarray, fx: np.ndarray, fy: np.ndarray) -> np.ndarray:
+    """Per point, (dx, dy, fx*dx + fy*dy) from in-plane eigenvectors `vecs` (..., 2), divided by its length.
+
+    The length is sqrt(np.vecdot(t, t)), which equals np.linalg.norm of the
+    single 3-vector bit for bit.
+    """
+    dx = vecs[..., 0]
+    dy = vecs[..., 1]
+    tangents = np.stack((dx, dy, fx * dx + fy * dy), axis=-1)
+    return tangents / np.sqrt(np.vecdot(tangents, tangents))[..., None]
+
 
 def shape_operator_curvatures(
-    surface: Any, X: np.ndarray, Y: np.ndarray
+    surface: Fourier_Series_Function, X: np.ndarray, Y: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Curvature of `surface` at grid points (X, Y) via the shape operator.
 
-    `surface` must expose Zx, Zy, Zxx, Zyy, Zxy (e.g. Fourier_Series_Function).
+    All grid points' 2x2 shape operators are solved in one batched
+    `np.linalg.eig` call, which runs the same LAPACK routine on each matrix
+    as a per-point call does.
 
     Returns:
         H: mean curvature
         K: gaussian curvature
-        k1, k2: principal curvatures, ordered k1 >= k2
-        dirs1, dirs2: principal directions as unit 3D tangent vectors on the surface
+        k1, k2: principal curvatures, ordered k1 >= k2, in X's dtype
+        dirs1, dirs2: principal directions as unit 3D tangent vectors on the surface, float64
     """
-    fx = surface.Zx(X, Y)
-    fy = surface.Zy(X, Y)
-    fxx = surface.Zxx(X, Y)
-    fyy = surface.Zyy(X, Y)
-    fxy = surface.Zxy(X, Y)
+    fx, fy, fxx, fyy, fxy = surface.derivatives(X, Y)
 
     # First fundamental form
     E = 1 + fx**2
@@ -43,26 +55,21 @@ def shape_operator_curvatures(
     S21 = (-F * L + E * M) / det
     S22 = (-F * M + E * N) / det
 
-    k1 = np.zeros_like(X)
-    k2 = np.zeros_like(X)
-    dirs1 = np.zeros(X.shape + (3,))
-    dirs2 = np.zeros(X.shape + (3,))
+    S = np.stack((np.stack((S11, S12), axis=-1), np.stack((S21, S22), axis=-1)), axis=-2)
+    vals, vecs = np.linalg.eig(S)
+    vals = vals.real
+    vecs = vecs.real
 
-    for i in range(X.shape[0]):
-        for j in range(X.shape[1]):
-            S = np.array([[S11[i, j], S12[i, j]],
-                          [S21[i, j], S22[i, j]]])
-            vals, vecs = np.linalg.eig(S)
-            vals = vals.real
-            vecs = vecs.real
-            order = np.argsort(vals)
-            k2[i, j], k1[i, j] = vals[order[0]], vals[order[1]]
-            dx2, dy2 = vecs[:, order[0]]
-            dx1, dy1 = vecs[:, order[1]]
-            dz1 = fx[i, j] * dx1 + fy[i, j] * dy1
-            dz2 = fx[i, j] * dx2 + fy[i, j] * dy2
-            dirs1[i, j, :] = np.array([dx1, dy1, dz1]) / np.linalg.norm([dx1, dy1, dz1])
-            dirs2[i, j, :] = np.array([dx2, dy2, dz2]) / np.linalg.norm([dx2, dy2, dz2])
+    # Index of each point's smaller (k2) and larger (k1) eigenvalue; equal values keep index order, as np.argsort does.
+    low = (vals[..., 0] > vals[..., 1]).astype(np.intp)
+    high = 1 - low
+    k2 = np.take_along_axis(vals, low[..., None], axis=-1)[..., 0].astype(X.dtype)
+    k1 = np.take_along_axis(vals, high[..., None], axis=-1)[..., 0].astype(X.dtype)
+    # Eigenvectors are the columns of vecs, so the index selects along the last axis.
+    vecs2 = np.take_along_axis(vecs, low[..., None, None], axis=-1)[..., 0]
+    vecs1 = np.take_along_axis(vecs, high[..., None, None], axis=-1)[..., 0]
+    dirs1 = _unit_tangents(vecs1, fx, fy).astype(float)
+    dirs2 = _unit_tangents(vecs2, fx, fy).astype(float)
 
     H = 0.5 * (k1 + k2)
     K = k1 * k2

@@ -165,6 +165,35 @@ class Fourier_Series_Function:
                 )
         return gxy
 
+    def derivatives(
+        self, x: np.ndarray, y: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """(Zx, Zy, Zxx, Zyy, Zxy), bit-identical to the five separate methods.
+
+        Evaluates cos and sin once per mode and shares them across all five
+        sums; every term uses the same expression and every sum the same
+        mode order as its own method.
+        """
+        gx = np.zeros_like(x)
+        gy = np.zeros_like(y)
+        gxx = np.zeros_like(x)
+        gyy = np.zeros_like(y)
+        gxy = np.zeros_like(y)
+        for i in range(-self.Nx, self.Nx + 1):
+            for j in range(-self.Ny, self.Ny + 1):
+                a = self.Anm[i + self.Nx, j + self.Ny]
+                phase = self.q0 * i * x + self.p0 * j * y
+                cos_phase = np.cos(phase)
+                sin_phase = np.sin(phase)
+                cos_minus_sin = cos_phase - sin_phase
+                cos_plus_sin = cos_phase + sin_phase
+                gx += a * self.q0 * i * cos_minus_sin
+                gy += a * self.p0 * j * cos_minus_sin
+                gxx -= a * self.q0 ** 2 * i ** 2 * cos_plus_sin
+                gyy -= a * self.p0 ** 2 * j ** 2 * cos_plus_sin
+                gxy -= a * self.q0 * self.p0 * i * j * cos_plus_sin
+        return gx, gy, gxx, gyy, gxy
+
 
 class Fourier_Point_Evaluator:
     """Z, Zx and Zy of a Fourier_Series_Function at one (x, y) point, all modes evaluated in one array operation.

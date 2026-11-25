@@ -8,8 +8,9 @@ pytest
 ## Coverage
 
 - `test_fourier_core.py` - `Fourier_Series_Function` (representation,
-  derivatives), `Fourier_Point_Evaluator` (bit-for-bit agreement with it)
-  and `get_fourier_modes`.
+  derivatives, bit-for-bit agreement of `derivatives` with the five
+  separate methods), `Fourier_Point_Evaluator` (bit-for-bit agreement with
+  it) and `get_fourier_modes`.
 - `test_fourier_fit.py` - `fit_coefficients`: coefficient recovery,
   regularization, and its underdetermined/low-redundancy/oversampling
   diagnostics.
@@ -21,7 +22,8 @@ pytest
 - `test_leaflet.py` - the leaflet-detection/tracking algorithm
   (`core/leaflet.py`).
 - `test_packing.py` - `median_multiple_threshold`.
-- `test_curvature.py` - `shape_operator_curvatures`, and `f`/`_thickness_root`
+- `test_curvature.py` - `shape_operator_curvatures` (including bit-for-bit
+  agreement with a per-point eig loop in float32 and float64), and `f`/`_thickness_root`
   (the ray-surface-intersection brentq search behind bilayer thickness),
   including rejecting a root only found via a widened bracket.
 - `test_analyze_rotation.py` - the rotation path in `analyze/analyze.py`.

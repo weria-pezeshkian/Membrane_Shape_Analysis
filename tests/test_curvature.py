@@ -6,6 +6,7 @@ brentq root search for a ray-surface intersection along a local normal
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from scipy.interpolate import RectBivariateSpline
 
 from CALM.core.curvature import _thickness_root, nearest_surface_intersection, shape_operator_curvatures, surface_normal
@@ -53,6 +54,62 @@ def test_shape_operator_curvature_directions_are_unit_tangent_vectors() -> None:
         # own local tangent basis (1, 0, fx) and (0, 1, fy), i.e. dz == fx*dx + fy*dy.
         # Linear in (dx, dy, dz), so it holds after the unit-length renormalization too.
         assert np.allclose(dirs[..., 2], fx * dirs[..., 0] + fy * dirs[..., 1])
+
+
+def _per_point_curvatures(
+    f: Fourier_Series_Function, X: np.ndarray, Y: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Reference: shape_operator_curvatures as a per-grid-point loop with one eig call per point."""
+    fx, fy = f.Zx(X, Y), f.Zy(X, Y)
+    fxx, fyy, fxy = f.Zxx(X, Y), f.Zyy(X, Y), f.Zxy(X, Y)
+    E = 1 + fx**2
+    F = fx * fy
+    G = 1 + fy**2
+    L = fxx / np.sqrt(1 + fx**2 + fy**2)
+    M = fxy / np.sqrt(1 + fx**2 + fy**2)
+    N = fyy / np.sqrt(1 + fx**2 + fy**2)
+    det = E * G - F**2
+    S11 = (G * L - F * M) / det
+    S12 = (G * M - F * N) / det
+    S21 = (-F * L + E * M) / det
+    S22 = (-F * M + E * N) / det
+    k1 = np.zeros_like(X)
+    k2 = np.zeros_like(X)
+    dirs1 = np.zeros(X.shape + (3,))
+    dirs2 = np.zeros(X.shape + (3,))
+    for i in range(X.shape[0]):
+        for j in range(X.shape[1]):
+            vals, vecs = np.linalg.eig(np.array([[S11[i, j], S12[i, j]], [S21[i, j], S22[i, j]]]))
+            vals = vals.real
+            vecs = vecs.real
+            order = np.argsort(vals)
+            k2[i, j], k1[i, j] = vals[order[0]], vals[order[1]]
+            dx2, dy2 = vecs[:, order[0]]
+            dx1, dy1 = vecs[:, order[1]]
+            dz1 = fx[i, j] * dx1 + fy[i, j] * dy1
+            dz2 = fx[i, j] * dx2 + fy[i, j] * dy2
+            dirs1[i, j, :] = np.array([dx1, dy1, dz1]) / np.linalg.norm([dx1, dy1, dz1])
+            dirs2[i, j, :] = np.array([dx2, dy2, dz2]) / np.linalg.norm([dx2, dy2, dz2])
+    return 0.5 * (k1 + k2), k1 * k2, k1, k2, dirs1, dirs2
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("shape", [(12, 12), (40, 1)])
+def test_shape_operator_curvatures_matches_a_per_point_eig_loop_bit_for_bit(dtype: type, shape: tuple[int, int]) -> None:
+    # float32 box, coefficients and grid give float32 derivatives and a single-precision eig, as in analyze's unrotated path.
+    rng = np.random.default_rng(7)
+    Lx, Ly = dtype(150.0), dtype(130.0)
+    f = Fourier_Series_Function(Lx, Ly, 3, 2)
+    f.setAnm(rng.normal(0.0, 3.0, size=f.Anm.shape).astype(dtype))
+    X = rng.uniform(0.0, 150.0, size=shape).astype(dtype)
+    Y = rng.uniform(0.0, 130.0, size=shape).astype(dtype)
+
+    result = shape_operator_curvatures(f, X, Y)
+    reference = _per_point_curvatures(f, X, Y)
+
+    for got, expected in zip(result, reference, strict=True):
+        assert got.dtype == expected.dtype
+        assert np.array_equal(got, expected)
 
 
 def _flat_interp(Lx: float, Ly: float, z: float) -> RectBivariateSpline:
