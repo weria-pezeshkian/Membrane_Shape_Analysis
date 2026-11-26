@@ -14,7 +14,7 @@ from typing import TypedDict, cast
 import MDAnalysis as mda
 import numpy as np
 import threadpoolctl
-from MDAnalysis.lib.distances import distance_array
+from MDAnalysis.lib.distances import apply_PBC, distance_array
 from scipy import ndimage
 from scipy.spatial import ConvexHull, cKDTree
 from tqdm import tqdm
@@ -57,10 +57,71 @@ class _FrameResult(TypedDict):
     hole_stats: _HoleStats | None
 
 
+def exclude_solvent(selection: str, remove_solvent: str | None) -> str:
+    """`selection` without the atoms `remove_solvent` (--remove-solvent's selection) matches."""
+    if remove_solvent is None:
+        return selection
+    return f"({selection}) and not ({remove_solvent})"
+
+
+def remove_tmd_without_solvent(remove_tmd: bool | str, remove_solvent: str | None) -> bool | str:
+    """--Remove-TMD's value, its own selection (when given one) passed through `exclude_solvent`.
+
+    Bare --Remove-TMD (True) uses the centering tracker's `sel1`, which the
+    tracker already passes through `exclude_solvent`.
+    """
+    return exclude_solvent(remove_tmd, remove_solvent) if isinstance(remove_tmd, str) else remove_tmd
+
+
+def leaflet_index_without_solvent(
+    u: mda.Universe,
+    ndx_groups: dict[str, list[int]] | None,
+    dynamic_selection: str | None,
+    remove_solvent: str | None,
+) -> tuple[dict[str, list[int]] | None, str | None]:
+    """The leaflet index (`resolve_index_source`'s `(ndx_groups, dynamic_selection)`) without the
+    --remove-solvent atoms, logging how many atoms --remove-solvent leaves out.
+
+    Index groups keep their atom order; a dynamic selection becomes
+    `exclude_solvent`'s combined selection.
+    """
+    if remove_solvent is None:
+        return ndx_groups, dynamic_selection
+    removed = u.select_atoms(remove_solvent)
+    logger.info(f"preparation: --remove-solvent leaves out {len(removed)} of {u.atoms.n_atoms} atoms")
+    if dynamic_selection is not None:
+        return None, exclude_solvent(dynamic_selection, remove_solvent)
+    assert ndx_groups is not None
+    removed_numbers = set((removed.indices + 1).tolist())
+    return {name: [x for x in ids if x not in removed_numbers] for name, ids in ndx_groups.items()}, None
+
+
+def _wrap_residues_by_cog(atoms: mda.core.groups.AtomGroup) -> None:
+    """Move each residue of `atoms` into the primary cell as one rigid unit, by its center of geometry.
+
+    Gives the same bits as MDAnalysis's `atoms.wrap(compound="residues",
+    center="cog")` for a group of unique atoms: the same float32 shift per
+    residue, added to every atom of that residue in one vectorized step.
+    MDAnalysis 2.10 adds each residue's shift through its own full scan of
+    the group's residue indices, which takes time proportional to atoms
+    times residues.
+    """
+    positions = atoms.positions
+    centers = atoms.center_of_geometry(wrap=False, compound="residues").astype(np.float32, copy=False)
+    shifts = apply_PBC(centers, atoms.dimensions) - centers
+    _, residue_of_atom = np.unique(atoms.resindices, return_inverse=True)
+    positions += shifts[residue_of_atom]
+    atoms.positions = positions
+
+
 class Rotation_and_Center_tracker:
     """Recenters a Universe on `sel1` each frame, and optionally tracks its
     rotation relative to frame 0 (by `sel2`'s direction if given, otherwise
-    by `sel1`'s gyration-tensor major axis)."""
+    by `sel1`'s gyration-tensor major axis).
+
+    With `remove_solvent`, `sel1`/`sel2` skip those atoms and centering,
+    wrapping and unwrapping move only the remaining atoms (`self.atoms`).
+    """
 
     def __init__(
         self,
@@ -68,11 +129,13 @@ class Rotation_and_Center_tracker:
         sel1: str = "protein",
         sel2: str | None = None,
         rotate: bool = False,
+        remove_solvent: str | None = None,
     ) -> None:
         self.u = u
+        self.atoms = u.atoms if remove_solvent is None else u.select_atoms(f"not ({remove_solvent})")
         self.rotate = rotate
-        self.sel1 = sel1
-        self.sel2 = sel2
+        self.sel1 = exclude_solvent(sel1, remove_solvent)
+        self.sel2 = None if sel2 is None else exclude_solvent(sel2, remove_solvent)
         self.base_rot_vector = np.zeros(3)
         self.current_vector = np.zeros(3)
 
@@ -93,14 +156,14 @@ class Rotation_and_Center_tracker:
 
         box_center = self.u.dimensions[:3] / 2.0
         if hasattr(sel.atoms,"bonds"):
-            if len(self.u.atoms.bonds)>0:
-                self.u.atoms.unwrap(compound="fragments", reference="cog")
+            if len(self.atoms.bonds)>0:
+                self.atoms.unwrap(compound="fragments", reference="cog")
         sel_center = sel.center_of_geometry(wrap=True)
 
         shift = box_center - sel_center
         shift[2] = 0.0
 
-        self.u.atoms.translate(shift)
+        self.atoms.translate(shift)
         # compound="residues" moves each residue back into the primary cell
         # as one rigid unit; compound="atoms" (the default) would instead
         # wrap every atom independently, re-splitting apart any residue
@@ -111,7 +174,7 @@ class Rotation_and_Center_tracker:
         # averaged from atoms on opposite sides of the box, scrambling the
         # positions real local structure (e.g. a lipid shell around a
         # protein) depends on.
-        self.u.atoms.wrap(compound="residues", center="cog")
+        _wrap_residues_by_cog(self.atoms)
 
         self.sel_center = box_center.copy()
 
@@ -132,8 +195,8 @@ class Rotation_and_Center_tracker:
             [0.0,    0.0,   1.0],
         ])
 
-        coords = self.u.atoms.positions
-        self.u.atoms.positions = (coords - self.sel_center) @ rot.T + self.sel_center
+        coords = self.atoms.positions
+        self.atoms.positions = (coords - self.sel_center) @ rot.T + self.sel_center
 
     def _distance_to_hull_along_vector(
         self, point: np.ndarray, vector: np.ndarray, hull: ConvexHull
@@ -436,6 +499,7 @@ def _init_worker(
     center: str | None,
     rotation_direction: str | None,
     rotate: bool,
+    remove_solvent: str | None = None,
     log_queue: Queue[logging.LogRecord] | None = None,
     log_levels: dict[str, int] | None = None,
 ) -> None:
@@ -446,6 +510,8 @@ def _init_worker(
     worker's numpy/scipy calls also trying to use every core oversubscribes
     the machine. With `log_queue`, this worker's CALM and MDAnalysis log
     records go to the main process through it (`WorkerLogForwarding`).
+    `remove_solvent` goes to the centering tracker; `ndx_groups` arrive
+    without those atoms already (`leaflet_index_without_solvent`).
     """
     if log_queue is not None and log_levels is not None:
         forward_logs_to_queue(log_queue, log_levels)
@@ -464,7 +530,7 @@ def _init_worker(
 
     ract = None
     if center is not None:
-        ract = Rotation_and_Center_tracker(u, center, rotation_direction, rotate)
+        ract = Rotation_and_Center_tracker(u, center, rotation_direction, rotate, remove_solvent)
         timer.step("reference frame centered" + (" and rotation axis measured" if rotate else ""))
 
     _worker_state["universe"] = u
@@ -932,6 +998,9 @@ def calc_fourier(args: argparse.Namespace, u: mda.Universe) -> None:
     if ndx_groups is None and dynamic_selection is None:
         sys.exit("An index selection or file has to be supplied. Exiting.")
     dynamic_select = ndx_groups is None
+    ndx_groups, dynamic_selection = leaflet_index_without_solvent(
+        u, ndx_groups, dynamic_selection, args.remove_solvent
+    )
 
     if args.lambda_x is None and args.lambda_y is None:
         # Deferred import: calibrate.lambda_calibration imports from this
@@ -983,7 +1052,8 @@ def calc_fourier(args: argparse.Namespace, u: mda.Universe) -> None:
         initializer=_init_worker,
         initargs=(
             args.structure, args.trajectory, ndx_groups, dynamic_select, dynamic_ref,
-            args.center, args.rotation_direction, args.rotate, log_forwarding.queue, log_forwarding.levels,
+            args.center, args.rotation_direction, args.rotate, args.remove_solvent,
+            log_forwarding.queue, log_forwarding.levels,
         ),
     ) as ex:
         fn = partial(_one_frame,
@@ -993,7 +1063,7 @@ def calc_fourier(args: argparse.Namespace, u: mda.Universe) -> None:
                     Nx=args.lambda_x,
                     Ny=args.lambda_y,
                     sqrt_n_atoms=args.gridsize,
-                    remove_tmd=args.remove_tmd,
+                    remove_tmd=remove_tmd_without_solvent(args.remove_tmd, args.remove_solvent),
                     regularize=args.regularize,
                     tmd_proximity_multiple=args.tmd_proximity_multiple,
                     )

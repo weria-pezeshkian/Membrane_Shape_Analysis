@@ -220,9 +220,10 @@ species, sat at exactly the same curvature) - undefined, not infinite.
 
 Shares the rest of `CALM analyze sft`'s arguments
 (`-F`/`-U`/`-S`/`--lambda_x`/`--lambda_y`/`--gridsize`/`-C`/`--rotate`/
-`--rotation-direction`/`--Remove-TMD`/`--regularization`/`-W`/`-c`/
-`--loud`/`--replay`/`--out-replay`) - see `CALM analyze sft --man` for
-those.
+`--rotation-direction`/`--Remove-TMD`/`--remove-solvent`/`--regularization`/
+`-W`/`-c`/`--loud`/`--replay`/`--out-replay`) - see `CALM analyze sft --man`
+for those. `--remove-solvent`'s atoms are also left out of every
+`--lipids` species.
 
 `--rotate` only ever affects the *saved spatial output*
 (`{frame}_lipid_fractions.npy`/`{frame}_hole_mask.npy`), never

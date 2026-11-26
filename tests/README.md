@@ -16,7 +16,11 @@ pytest
   diagnostics.
 - `test_fourier_build.py` - the `--Remove-TMD` hole-detection pipeline
   (`_tmd_threshold`, `_hole_mask_for_layer`, `_close_enclosed_gaps`,
-  `_one_frame`), the dynamic-leaflet-tracking path, and `calc_fourier`'s
+  `_one_frame`), the dynamic-leaflet-tracking path, `_wrap_residues_by_cog`
+  (bit-for-bit agreement with MDAnalysis's own residue wrap), `--remove-solvent`
+  (`exclude_solvent`, `remove_tmd_without_solvent`,
+  `leaflet_index_without_solvent`, and the centering tracker moving every
+  other atom exactly as without the flag while leaving those atoms alone), and `calc_fourier`'s
   progress lines, including the worker's per-step lines reaching the main
   process.
 - `test_progress_log.py` - `core/progress_log.py`: `StageTimer`'s step and

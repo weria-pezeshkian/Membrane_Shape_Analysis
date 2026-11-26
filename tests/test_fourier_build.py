@@ -51,6 +51,95 @@ class _RecordList(logging.Handler):
         self.records.append(record)
 
 
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("scattered", [False, True])
+@pytest.mark.parametrize("box", [[87.3, 91.9, 120.4, 90.0, 90.0, 90.0], [87.3, 91.9, 120.4, 90.0, 90.0, 60.0]])
+def test_wrap_residues_by_cog_matches_mdanalysis_wrap_bit_for_bit(
+    seed: int, scattered: bool, box: list[float]
+) -> None:
+    # scattered: a residue's atoms are spread through the atom order instead
+    # of sitting next to each other. The second box is triclinic.
+    rng = np.random.default_rng(seed)
+    sizes = rng.integers(1, 6, size=400)
+    resindex = np.repeat(np.arange(len(sizes)), sizes)
+    if scattered:
+        resindex = rng.permutation(resindex)
+    n_atoms = len(resindex)
+    # Each residue sits around a random center inside or outside the box, its
+    # atoms a few Angstrom apart, so some residues straddle a boundary.
+    centers = rng.uniform(-60.0, 150.0, size=(len(sizes), 3))
+    positions = (centers[resindex] + rng.normal(0.0, 3.0, size=(n_atoms, 3))).astype(np.float32)
+
+    u = mda.Universe.empty(n_atoms, n_residues=len(sizes), atom_resindex=resindex, trajectory=True)
+    u.dimensions = box
+    u.atoms.positions = positions
+    u.atoms.wrap(compound="residues", center="cog")
+    expected = u.atoms.positions.copy()
+
+    u.atoms.positions = positions
+    fb._wrap_residues_by_cog(u.atoms)
+    assert u.atoms.positions.tobytes() == expected.tobytes()
+    assert not np.array_equal(expected, positions)
+
+
+def test_exclude_solvent_combines_selections_only_when_given() -> None:
+    assert fb.exclude_solvent("name PO4", None) == "name PO4"
+    assert fb.exclude_solvent("name PO4", "name W NA CL") == "(name PO4) and not (name W NA CL)"
+
+
+def test_remove_tmd_without_solvent_changes_only_a_selection() -> None:
+    assert fb.remove_tmd_without_solvent(False, "name W") is False
+    assert fb.remove_tmd_without_solvent(True, "name W") is True
+    assert fb.remove_tmd_without_solvent("name BB", "name W") == "(name BB) and not (name W)"
+    assert fb.remove_tmd_without_solvent("name BB", None) == "name BB"
+
+
+def _universe_with_solvent(seed: int) -> mda.Universe:
+    """10 'BB' atoms in one residue, 100 two-atom 'PO4'/'C1' residues and 300 one-atom 'W' residues,
+    scattered across and beyond a 60 x 60 x 80 box."""
+    rng = np.random.default_rng(seed)
+    names = ["BB"] * 10 + ["PO4", "C1"] * 100 + ["W"] * 300
+    resindex = np.concatenate([np.zeros(10, int), np.repeat(np.arange(1, 101), 2), np.arange(101, 401)])
+    u = mda.Universe.empty(len(names), n_residues=401, atom_resindex=resindex, trajectory=True)
+    u.add_TopologyAttr("name", names)
+    u.dimensions = [60.0, 60.0, 80.0, 90.0, 90.0, 90.0]
+    centers = rng.uniform(-20.0, 80.0, size=(401, 3))
+    u.atoms.positions = (centers[resindex] + rng.normal(0.0, 2.0, size=(len(names), 3))).astype(np.float32)
+    return u
+
+
+def test_leaflet_index_without_solvent_filters_groups_in_order_and_combines_a_selection() -> None:
+    u = _universe_with_solvent(0)
+    ndx = {"Upper": [415, 3, 12, 220], "Lower": [11, 300, 14]}
+    groups, selection = fb.leaflet_index_without_solvent(u, ndx, None, "name W")
+    # Atom numbers are 1-based: 211 and above are W atoms.
+    assert groups == {"Upper": [3, 12], "Lower": [11, 14]}
+    assert selection is None
+
+    groups, selection = fb.leaflet_index_without_solvent(u, None, "name PO4", "name W")
+    assert groups is None
+    assert selection == "(name PO4) and not (name W)"
+
+    assert fb.leaflet_index_without_solvent(u, ndx, None, None) == (ndx, None)
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_tracker_with_remove_solvent_moves_the_other_atoms_exactly_as_without_it(seed: int) -> None:
+    full = _universe_with_solvent(seed)
+    reduced = _universe_with_solvent(seed)
+    raw = reduced.atoms.positions.copy()
+    solvent = reduced.select_atoms("name W").indices
+    kept = reduced.select_atoms("not name W").indices
+
+    fb.Rotation_and_Center_tracker(full, "name BB", None, rotate=True)
+    tracker = fb.Rotation_and_Center_tracker(reduced, "name BB", None, rotate=True, remove_solvent="name W")
+
+    assert full.atoms.positions[kept].tobytes() == reduced.atoms.positions[kept].tobytes()
+    assert reduced.atoms.positions[solvent].tobytes() == raw[solvent].tobytes()
+    assert not np.array_equal(full.atoms.positions[solvent], raw[solvent])
+    assert tracker.sel1 == "(name BB) and not (name W)"
+
+
 def test_tmd_threshold_is_half_the_shortest_wavelength() -> None:
     # Lx/Nx = 300/30 = 10 A (the fit's shortest representable wavelength);
     # Nyquist spacing is half that.
@@ -538,7 +627,7 @@ def test_calc_fourier_runs_end_to_end_with_a_dynamic_selection(tmp_path: Path) -
         structure=str(gro_path), trajectory=str(gro_path),
         center=None, rotation_direction=None, rotate=False,
         out=str(out_dir), lambda_x=None, lambda_y=None, gridsize=10,
-        remove_tmd=False, regularize=False, min_balance=0.6, margin=2.0,
+        remove_tmd=False, remove_solvent=None, regularize=False, min_balance=0.6, margin=2.0,
         tmd_proximity_multiple=2.0,
     )
 
@@ -605,7 +694,7 @@ def test_calc_fourier_auto_selects_lambda_when_none_given(tmp_path: Path, caplog
         structure=str(gro_path), trajectory=str(gro_path),
         center=None, rotation_direction=None, rotate=False,
         out=str(out_dir), lambda_x=None, lambda_y=None, gridsize=10,
-        remove_tmd=False, regularize=False, min_balance=0.6, margin=2.0,
+        remove_tmd=False, remove_solvent=None, regularize=False, min_balance=0.6, margin=2.0,
         tmd_proximity_multiple=2.0,
     )
 
@@ -667,7 +756,7 @@ def test_calc_fourier_raises_gridsize_when_not_given_to_avoid_aliasing(tmp_path:
         structure=str(gro_path), trajectory=str(gro_path),
         center=None, rotation_direction=None, rotate=False,
         out=str(out_dir), lambda_x=None, lambda_y=None, gridsize=None,
-        remove_tmd=False, regularize=False, min_balance=0.6, margin=2.0,
+        remove_tmd=False, remove_solvent=None, regularize=False, min_balance=0.6, margin=2.0,
         tmd_proximity_multiple=2.0,
     )
 
@@ -694,7 +783,7 @@ def test_calc_fourier_leaves_an_explicitly_given_gridsize_untouched(tmp_path: Pa
         structure=str(gro_path), trajectory=str(gro_path),
         center=None, rotation_direction=None, rotate=False,
         out=str(out_dir), lambda_x=None, lambda_y=None, gridsize=10,
-        remove_tmd=False, regularize=False, min_balance=0.6, margin=2.0,
+        remove_tmd=False, remove_solvent=None, regularize=False, min_balance=0.6, margin=2.0,
         tmd_proximity_multiple=2.0,
     )
 

@@ -27,7 +27,10 @@ from ..core.fourier_build import (
     _init_worker,
     _remove_tmd_hole_mask,
     _worker_state,
+    exclude_solvent,
+    leaflet_index_without_solvent,
     log_frame_plan,
+    remove_tmd_without_solvent,
 )
 from ..core.fourier_core import Fourier_Series_Function, get_fourier_modes, resolve_build_gridsize
 from ..core.headgroup import (
@@ -158,10 +161,12 @@ def _one_lipid_frame(
     tmd_far_multiple: float = 5.0,
     tmd_proximity_multiple: float = 2.0,
     headgroup_override: dict[str, list[str]] | None = None,
+    remove_solvent: str | None = None,
 ) -> _LipidFrameResult:
     """Fit one frame's leaflet surfaces and save its lipid-composition/area-per-lipid output.
 
     Lipid positions come from a fresh, per-species `resname` selection
+    without `remove_solvent`'s atoms
     (grouped into residues via `_headgroup_centers`, or `_named_headgroup_centers`
     for any species in `headgroup_override`) - independent of whatever atoms
     `-n`/`--index` used to fit the leaflet surfaces, since that fit selection
@@ -291,7 +296,7 @@ def _one_lipid_frame(
     counts_upper = np.zeros(len(species))
     counts_lower = np.zeros(len(species))
     for i, name in enumerate(species):
-        atoms = universe.select_atoms(f"resname {name}")
+        atoms = universe.select_atoms(exclude_solvent(f"resname {name}", remove_solvent))
         if headgroup_override and name in headgroup_override:
             xy, z, hub_xy = _named_headgroup_centers(atoms, headgroup_override[name])
         else:
@@ -606,6 +611,9 @@ def calc_lipids(args: argparse.Namespace, u: mda.Universe) -> None:
     if ndx_groups is None and dynamic_selection is None:
         sys.exit("An index selection or file has to be supplied. Exiting.")
     dynamic_select = ndx_groups is None
+    ndx_groups, dynamic_selection = leaflet_index_without_solvent(
+        u, ndx_groups, dynamic_selection, args.remove_solvent
+    )
 
     if args.lambda_x is None and args.lambda_y is None:
         # Deferred import: see core/fourier_build.py::calc_fourier's own
@@ -653,7 +661,8 @@ def calc_lipids(args: argparse.Namespace, u: mda.Universe) -> None:
         initializer=_init_worker,
         initargs=(
             args.structure, args.trajectory, ndx_groups, dynamic_select, dynamic_ref,
-            args.center, args.rotation_direction, args.rotate, log_forwarding.queue, log_forwarding.levels,
+            args.center, args.rotation_direction, args.rotate, args.remove_solvent,
+            log_forwarding.queue, log_forwarding.levels,
         ),
     ) as ex:
         fn = partial(_one_lipid_frame,
@@ -665,9 +674,10 @@ def calc_lipids(args: argparse.Namespace, u: mda.Universe) -> None:
                     Ny=args.lambda_y,
                     sqrt_n_atoms=args.gridsize,
                     regularize=args.regularize,
-                    remove_tmd=args.remove_tmd,
+                    remove_tmd=remove_tmd_without_solvent(args.remove_tmd, args.remove_solvent),
                     tmd_proximity_multiple=args.tmd_proximity_multiple,
                     headgroup_override=headgroup_override,
+                    remove_solvent=args.remove_solvent,
                     )
 
         futures = [ex.submit(fn, x) for x in frames]

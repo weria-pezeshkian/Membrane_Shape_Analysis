@@ -78,6 +78,16 @@ CALM analyze sft -f traj.xtc -s structure.tpr -o out_dir -n "name PO4" [options]
   coefficients' cross-frame statistics. Only enable it for single/few-frame
   curvature visualization, where per-frame overfitting is the bigger risk.
 
+## Leaving atoms out
+
+- `--remove-solvent` - MDAnalysis selection of atoms CALM leaves out of
+  every step, e.g. `--remove-solvent 'name W NA CL'`. The leaflet atoms
+  (`-n`/`--index-file`), `--center`, `--rotation-direction` and
+  `--Remove-TMD` all skip these atoms, and centering, wrapping and
+  unwrapping move only the atoms that remain. Leaving out atoms that none
+  of those selections use changes no output; it saves the time centering
+  spends on them, which in a large, solvated system is most of it.
+
 ## Centering and rotation
 
 - `-C`, `--center` - MDAnalysis selection to center each frame on.

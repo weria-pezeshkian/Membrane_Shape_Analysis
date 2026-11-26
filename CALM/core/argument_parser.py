@@ -334,6 +334,11 @@ def add_build_arguments(
              "selection is used instead and --center is not required (see --man)",
     )
     optional.add_argument(
+        '--remove-solvent', dest='remove_solvent', default=None, metavar='SELECTION',
+        help="MDAnalysis selection of atoms left out of every step: all other selections, centering, "
+             "wrapping and unwrapping (e.g. 'name W NA CL', see --man)",
+    )
+    optional.add_argument(
         '--tmd-proximity-multiple', dest='tmd_proximity_multiple', default=2.0, type=float,
         help="how far (as a multiple of the lipid-packing threshold) an unsupported grid point can "
              "sit from a --Remove-TMD atom and still count as caused by it (default: 2.0, see --man)",

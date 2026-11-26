@@ -183,9 +183,11 @@ trusting D.
 ## Other build arguments
 
 Shares `-F`/`-U`/`-S`/`--lambda_x`/`--lambda_y`/`--gridsize`/
-`--Remove-TMD`/`--regularization`/`-W`/`-c`/`--loud`/`--replay`/
-`--out-replay` with `CALM analyze sft` - see `CALM analyze sft --man` for
-those. There is no `--rotate`/`--rotation-direction` here (nothing in this
+`--Remove-TMD`/`--remove-solvent`/`--regularization`/`-W`/`-c`/`--loud`/
+`--replay`/`--out-replay` with `CALM analyze sft` - see
+`CALM analyze sft --man` for those. `--remove-solvent`'s atoms are also
+left out of every tracked `--lipids` species and `--select` selection.
+There is no `--rotate`/`--rotation-direction` here (nothing in this
 command's output depends on rotational alignment) and no `--center`
 (centering on a selection that overlaps or moves together with what's
 being tracked would remove real signal from the very displacement being

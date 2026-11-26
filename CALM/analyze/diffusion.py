@@ -34,7 +34,10 @@ from ..core.fourier_build import (
     _init_worker,
     _remove_tmd_hole_mask,
     _worker_state,
+    exclude_solvent,
+    leaflet_index_without_solvent,
     log_frame_plan,
+    remove_tmd_without_solvent,
 )
 from ..core.fourier_core import (
     Fourier_Series_Function,
@@ -684,7 +687,10 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
         _validate_headgroup_override(u, species, headgroup_override)
     _require_bonds(u)
 
-    blocks = _track_blocks(species, args.select, args.select_whole, args.select_label)
+    blocks = [
+        block._replace(select_string=exclude_solvent(block.select_string, args.remove_solvent))
+        for block in _track_blocks(species, args.select, args.select_whole, args.select_label)
+    ]
     tracked_points = _resolve_tracked_points(u, blocks)
     np.save(Path(args.out, "tracked_points.npy"), tracked_points)
 
@@ -698,6 +704,9 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
     if ndx_groups is None and dynamic_selection is None:
         sys.exit("An index selection or file has to be supplied. Exiting.")
     dynamic_select = ndx_groups is None
+    ndx_groups, dynamic_selection = leaflet_index_without_solvent(
+        u, ndx_groups, dynamic_selection, args.remove_solvent
+    )
 
     if args.lambda_x is None and args.lambda_y is None:
         # Deferred import: see core/fourier_build.py::calc_fourier's own
@@ -737,6 +746,7 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
         initializer=_init_worker,
         initargs=(
             args.structure, args.trajectory, ndx_groups, dynamic_select, dynamic_ref, None, None, False,
+            args.remove_solvent,
             log_forwarding.queue, log_forwarding.levels,
         ),
     ) as ex:
@@ -750,7 +760,7 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
             Nx=args.lambda_x,
             Ny=args.lambda_y,
             regularize=args.regularize,
-            remove_tmd=args.remove_tmd,
+            remove_tmd=remove_tmd_without_solvent(args.remove_tmd, args.remove_solvent),
             tmd_proximity_multiple=args.tmd_proximity_multiple,
             gridsize=args.gridsize,
             force_middle=args.force_middle,
