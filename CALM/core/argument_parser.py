@@ -511,6 +511,17 @@ class _CommentedLogFormatter(logging.Formatter):
         return "\n".join(f"# {line}" for line in message.splitlines())
 
 
+class _MinimumLevelFilter(logging.Filter):
+    """Passes log records at `level` and above."""
+
+    def __init__(self, level: int) -> None:
+        super().__init__()
+        self.level = level
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno >= self.level
+
+
 def attach_replay_log_handler(
     replay_path: str,
     logger_name: str = "MDAnalysis",
@@ -535,6 +546,10 @@ def attach_replay_log_handler(
     if console_level is not None:
         console_handler = logging.StreamHandler()
         console_handler.setLevel(console_level)
+        # tqdm's logging_redirect_tqdm copies a console handler's filters, not
+        # its level, onto the handler it prints through; this filter carries
+        # console_level over to it.
+        console_handler.addFilter(_MinimumLevelFilter(console_level))
         console_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
         target_logger.addHandler(console_handler)
 

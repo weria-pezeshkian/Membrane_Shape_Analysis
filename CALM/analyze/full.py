@@ -13,6 +13,8 @@ from ..analyze.sft import build_sft
 from ..core import argument_parser as arg_helper
 from ..core.fourier_sft import SFT
 from ..core.manual import add_manual
+from ..core.progress_log import StageTimer
+from ..core.spinner import preparation_spinner
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +96,7 @@ def full(args: list[str]) -> None:
         console_level=logging.INFO if ns.loud else logging.WARNING,
     )
 
+    preparation_spinner.start()
     if ns.clear:
         arg_helper.clear_output_directory(ns.out)
 
@@ -102,7 +105,9 @@ def full(args: list[str]) -> None:
 
         universe = None
         if ns.trajectory is not None and ns.structure is not None:
+            timer = StageTimer(logger, "preparation")
             universe = mda.Universe(Path(ns.structure), Path(ns.trajectory))
+            timer.step(f"universe loaded ({universe.atoms.n_atoms} atoms, {universe.trajectory.n_frames} frames)")
 
         if using_precomputed_sft:
             sft_obj = SFT.from_directory(ns.sft)
@@ -122,6 +127,8 @@ def full(args: list[str]) -> None:
     except Exception as e:
         logger.error(f"Error: {e}")
         raise
+    finally:
+        preparation_spinner.stop()
 
 
 if __name__ == "__main__":

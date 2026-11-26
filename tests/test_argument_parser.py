@@ -12,9 +12,11 @@ action.dest) raised AttributeError. lipids_species_token covers --lipids'
 from __future__ import annotations
 
 import argparse
+import logging
 from pathlib import Path
 
 import pytest
+from tqdm.contrib.logging import logging_redirect_tqdm
 
 from CALM.core import argument_parser as arg_helper
 from CALM.core.manual import add_manual
@@ -259,3 +261,26 @@ def test_resolve_index_source_prefers_index_file_over_index(tmp_path: Path) -> N
     ndx_groups, dynamic_selection = arg_helper.resolve_index_source(ns)
     assert ndx_groups == {"Upper": [1, 2], "Lower": [3, 4]}
     assert dynamic_selection is None
+
+
+def test_console_level_holds_inside_logging_redirect_tqdm(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logger = logging.getLogger("CALM_test_console_level")
+    arg_helper.attach_replay_log_handler(
+        str(tmp_path / "replay.txt"), logger_name=logger.name, console_level=logging.WARNING
+    )
+    try:
+        with logging_redirect_tqdm(loggers=[logger]):
+            logger.info("info record")
+            logger.warning("warning record")
+        console = capsys.readouterr().err
+        assert "warning record" in console
+        assert "info record" not in console
+        replay = (tmp_path / "replay.txt").read_text()
+        assert "info record" in replay
+        assert "warning record" in replay
+    finally:
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()

@@ -13,7 +13,9 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 from ..core.curvature import _thickness_root, shape_operator_curvatures
 from ..core.fourier_core import Fourier_Series_Function, get_fourier_modes, resolve_build_gridsize
 from ..core.fourier_sft import SFT
+from ..core.progress_log import StageTimer
 from ..core.rotation import recover_rotation_angle, rotated_grid
+from ..core.spinner import preparation_spinner
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +112,8 @@ def analysis(
         Nx_for_grid, Ny_for_grid = get_fourier_modes(sft.dimensions[0], lambda_x, lambda_y)
         gridsize = resolve_build_gridsize(None, Nx_for_grid, Ny_for_grid)
 
+    preparation_spinner.stop()
+    timer = StageTimer(logger, "analysis")
     # logging_redirect_tqdm only patches the loggers passed to it (root, if
     # none given) - the console handler that actually prints logger.warning
     # below lives on the "CALM" logger itself (attach_replay_log_handler),
@@ -254,6 +258,8 @@ def analysis(
                     if rotated:
                         principal_dirs = circle_cutter(principal_dirs, dimensions)
                     np.save(f"{args.out}/{frame:0{num_digits}d}_principal_dirs.npy", principal_dirs)
+
+    timer.step(f"{', '.join(methods)} computed for {len(sft.frame_indices)} frames")
 
 
 if __name__ == "__main__":

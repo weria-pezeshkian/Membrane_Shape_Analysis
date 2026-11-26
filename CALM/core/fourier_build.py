@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from multiprocessing.queues import Queue
 from typing import TypedDict, cast
 
 import MDAnalysis as mda
@@ -15,6 +17,8 @@ import threadpoolctl
 from MDAnalysis.lib.distances import distance_array
 from scipy import ndimage
 from scipy.spatial import ConvexHull, cKDTree
+from tqdm import tqdm
+from tqdm.contrib.logging import logging_redirect_tqdm
 
 from ..core import argument_parser as arg_helper
 from ..core.curvature import nearest_surface_intersection, surface_normal
@@ -28,6 +32,8 @@ from ..core.fourier_core import (
 from ..core.fourier_fit import fit_coefficients
 from ..core.leaflet import _label_by_z, apply_margin_filter, get_components, track_components
 from ..core.packing import median_multiple_threshold
+from ..core.progress_log import StageTimer, WorkerLogForwarding, forward_logs_to_queue
+from ..core.spinner import preparation_spinner
 
 logger = logging.getLogger(__name__)
 
@@ -430,17 +436,24 @@ def _init_worker(
     center: str | None,
     rotation_direction: str | None,
     rotate: bool,
+    log_queue: Queue[logging.LogRecord] | None = None,
+    log_levels: dict[str, int] | None = None,
 ) -> None:
     """ProcessPoolExecutor initializer: opens this worker's own Universe once.
 
     Also caps this worker's BLAS thread pool to 1: process-level
     parallelism (one worker per frame) already uses every core, so each
     worker's numpy/scipy calls also trying to use every core oversubscribes
-    the machine.
+    the machine. With `log_queue`, this worker's CALM and MDAnalysis log
+    records go to the main process through it (`WorkerLogForwarding`).
     """
+    if log_queue is not None and log_levels is not None:
+        forward_logs_to_queue(log_queue, log_levels)
     threadpoolctl.threadpool_limits(1)
 
+    timer = StageTimer(logger, f"worker {os.getpid()}")
     u = mda.Universe(structure, trajectory)
+    timer.step("universe loaded")
 
     if not dynamic_select:
         assert ndx_groups is not None
@@ -452,6 +465,7 @@ def _init_worker(
     ract = None
     if center is not None:
         ract = Rotation_and_Center_tracker(u, center, rotation_direction, rotate)
+        timer.step("reference frame centered" + (" and rotation axis measured" if rotate else ""))
 
     _worker_state["universe"] = u
     _worker_state["layer_group"] = layer_group
@@ -503,11 +517,16 @@ def _build_dynamic_leaflet_reference(
     fresh - a single-frame operation, done once in the main process before
     the worker pool starts, not a pass over the whole trajectory.
     """
+    timer = StageTimer(logger, "preparation")
     u.trajectory[frame0]
     selection = u.select_atoms(dynamic_selection)
     dimensions = np.array(u.dimensions, dtype=np.float64)
     first_upper, first_lower, cutoff = _bootstrap_dynamic_leaflet_split(
         selection.positions.copy(), dimensions, min_balance, margin
+    )
+    timer.step(
+        f"leaflet reference built from frame {frame0} ({len(first_upper)} upper, {len(first_lower)} lower "
+        f"of {len(selection)} selected atoms, cutoff {cutoff:.2f} Angstrom)"
     )
     return _DynamicLeafletReference(
         selection=dynamic_selection,
@@ -789,6 +808,14 @@ def _remove_tmd_hole_mask(
     return hole_mask, hole_corner, hole_stats
 
 
+def log_frame_plan(frames: list[int], step: int, gridsize: int, workers: int) -> None:
+    """Log which frames the worker pool processes, on which grid, with how many workers."""
+    logger.info(
+        f"preparation: {len(frames)} frames to process (frames {frames[0]} to {frames[-1]}, step {step}), "
+        f"{gridsize} x {gridsize} grid, {workers} worker processes"
+    )
+
+
 def _one_frame(
     frame: int,
     *,
@@ -819,14 +846,17 @@ def _one_frame(
     )
 
     num_digits = len(str(abs(until)))
+    timer = StageTimer(logger, f"frame {frame}")
     ts = universe.trajectory[frame]
     dimensions = ts.dimensions
     x = np.linspace(0, dimensions[:3][0], sqrt_n_atoms, endpoint=False)
     y = np.linspace(0, dimensions[:3][1], sqrt_n_atoms, endpoint=False)
     X, Y = np.meshgrid(x, y)
+    timer.step(f"read by worker {os.getpid()}")
 
     if dynamic_select:
         layer_group, layer_group_2 = _dynamic_leaflet_groups(universe, dimensions)
+        timer.step(f"leaflets split ({len(layer_group)} upper, {len(layer_group_2)} lower atoms)")
 
     Nx, Ny = get_fourier_modes(dimensions[:3], lambda_x=Nx, lambda_y=Ny, diagnostics=diagnostics)
 
@@ -838,6 +868,7 @@ def _one_frame(
         if rotation_and_center.rotate:
             rotation_and_center._get_vec(base=False)
             q_angle = rotation_and_center._get_rotation_angle()
+        timer.step("centered" + (" and rotation measured" if rotation_and_center.rotate else ""))
 
     fourier1, q = _fourier_by_layer(
         layer_group, dimensions[:3], Nx, Ny, regularize=regularize, diagnostics=diagnostics
@@ -847,6 +878,7 @@ def _one_frame(
     )
     fouriermiddle = Fourier_Series_Function(dimensions[:3][0], dimensions[:3][1], Nx, Ny)
     fouriermiddle.setAnm(average_coefficients(fourier1.Anm, fourier2.Anm))
+    timer.step(f"surfaces fitted (Nx={Nx}, Ny={Ny})")
 
     hole_stats: _HoleStats | None = None
     if remove_tmd:
@@ -854,6 +886,7 @@ def _one_frame(
             remove_tmd, rotation_and_center, universe, layer_group, layer_group_2,
             fourier1, fourier2, X, Y, dimensions[:3][0], dimensions[:3][1], Nx, Ny, tmd_proximity_multiple,
         )
+        timer.step(f"--Remove-TMD hole mask built on a {X.shape[1]} x {X.shape[0]} grid")
 
     if q_angle is not None:
         q = _rotate_q(q, q_angle)
@@ -881,6 +914,7 @@ def _one_frame(
         # triangle boundary (see _remove_tmd_hole_mask's own docstring).
         filecorner = raw_dir / f"{frame:0{num_digits}d}_hole_corner.npy"
         np.save(filecorner, hole_corner)
+    timer.finish("written")
 
     return {"frame": frame, "diagnostics": diagnostics, "hole_stats": hole_stats}
 
@@ -929,6 +963,7 @@ def calc_fourier(args: argparse.Namespace, u: mda.Universe) -> None:
         u.trajectory[frames[0]]
         Nx_for_grid, Ny_for_grid = get_fourier_modes(u.dimensions[:3], args.lambda_x, args.lambda_y)
         args.gridsize = resolve_build_gridsize(None, Nx_for_grid, Ny_for_grid)
+    log_frame_plan(frames, args.Step, args.gridsize, args.Workers)
 
     dynamic_ref = None
     if dynamic_select:
@@ -941,12 +976,14 @@ def calc_fourier(args: argparse.Namespace, u: mda.Universe) -> None:
             u, frames[0], dynamic_selection, args.min_balance, args.margin
         )
 
-    with ProcessPoolExecutor(
+    # The spinner thread ends before the pool forks its workers.
+    preparation_spinner.stop()
+    with WorkerLogForwarding() as log_forwarding, ProcessPoolExecutor(
         max_workers=args.Workers,
         initializer=_init_worker,
         initargs=(
             args.structure, args.trajectory, ndx_groups, dynamic_select, dynamic_ref,
-            args.center, args.rotation_direction, args.rotate,
+            args.center, args.rotation_direction, args.rotate, log_forwarding.queue, log_forwarding.levels,
         ),
     ) as ex:
         fn = partial(_one_frame,
@@ -962,38 +999,44 @@ def calc_fourier(args: argparse.Namespace, u: mda.Universe) -> None:
                     )
 
         futures = [ex.submit(fn, x) for x in frames]
+        # Under the fork start method the first submit forks every worker;
+        # the listener thread starts after the submits.
+        log_forwarding.start()
         hole_totals: _HoleStats | None = None
-        for future in futures:
-            result: _FrameResult = future.result()  # surfaces exceptions raised in worker processes
-            frame_num = result["frame"]
-            for level, message in result["diagnostics"]:
-                log_fn = logger.warning if level == "warning" else logger.info
-                log_fn(f"frame {frame_num}: {message}")
+        # The console handler lives on the "CALM" logger, so it is named here
+        # for its records to print above the bar.
+        with logging_redirect_tqdm(loggers=[logging.getLogger("CALM")]):
+            for future in tqdm(futures, desc="fitting surfaces"):
+                result: _FrameResult = future.result()  # surfaces exceptions raised in worker processes
+                frame_num = result["frame"]
+                for level, message in result["diagnostics"]:
+                    log_fn = logger.warning if level == "warning" else logger.info
+                    log_fn(f"frame {frame_num}: {message}")
 
-            stats = result["hole_stats"]
-            if stats is None:
-                continue
-            logger.info(
-                f"frame {frame_num}: --Remove-TMD flagged "
-                f"{stats['upper']['total']}/{stats['n_grid']} upper and "
-                f"{stats['lower']['total']}/{stats['n_grid']} lower grid points as holes "
-                f"(triangle cells upper/lower: {stats['upper']['triangle_cells']}/{stats['lower']['triangle_cells']}, "
-                f"whole-square cells upper/lower: "
-                f"{stats['upper']['whole_square_cells']}/{stats['lower']['whole_square_cells']}, "
-                f"enclosed gaps closed upper/lower: {stats['upper']['closed_gap']}/{stats['lower']['closed_gap']})"
-            )
-            if hole_totals is None:
-                hole_totals = {
-                    "n_grid": 0,
-                    "upper": {"triangle_cells": 0, "whole_square_cells": 0, "closed_gap": 0, "total": 0},
-                    "lower": {"triangle_cells": 0, "whole_square_cells": 0, "closed_gap": 0, "total": 0},
-                }
-            hole_totals["n_grid"] += stats["n_grid"]
-            layer_pairs = ((stats["upper"], hole_totals["upper"]), (stats["lower"], hole_totals["lower"]))
-            for stats_layer, totals_layer in layer_pairs:
-                totals_layer_dict = cast(dict, totals_layer)
-                for key, value in stats_layer.items():
-                    totals_layer_dict[key] += value
+                stats = result["hole_stats"]
+                if stats is None:
+                    continue
+                logger.info(
+                    f"frame {frame_num}: --Remove-TMD flagged "
+                    f"{stats['upper']['total']}/{stats['n_grid']} upper and "
+                    f"{stats['lower']['total']}/{stats['n_grid']} lower grid points as holes "
+                    f"(triangle cells upper/lower: {stats['upper']['triangle_cells']}/{stats['lower']['triangle_cells']}, "
+                    f"whole-square cells upper/lower: "
+                    f"{stats['upper']['whole_square_cells']}/{stats['lower']['whole_square_cells']}, "
+                    f"enclosed gaps closed upper/lower: {stats['upper']['closed_gap']}/{stats['lower']['closed_gap']})"
+                )
+                if hole_totals is None:
+                    hole_totals = {
+                        "n_grid": 0,
+                        "upper": {"triangle_cells": 0, "whole_square_cells": 0, "closed_gap": 0, "total": 0},
+                        "lower": {"triangle_cells": 0, "whole_square_cells": 0, "closed_gap": 0, "total": 0},
+                    }
+                hole_totals["n_grid"] += stats["n_grid"]
+                layer_pairs = ((stats["upper"], hole_totals["upper"]), (stats["lower"], hole_totals["lower"]))
+                for stats_layer, totals_layer in layer_pairs:
+                    totals_layer_dict = cast(dict, totals_layer)
+                    for key, value in stats_layer.items():
+                        totals_layer_dict[key] += value
 
         if hole_totals is not None:
             logger.info(

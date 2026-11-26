@@ -16,7 +16,13 @@ pytest
   diagnostics.
 - `test_fourier_build.py` - the `--Remove-TMD` hole-detection pipeline
   (`_tmd_threshold`, `_hole_mask_for_layer`, `_close_enclosed_gaps`,
-  `_one_frame`) and the dynamic-leaflet-tracking path.
+  `_one_frame`), the dynamic-leaflet-tracking path, and `calc_fourier`'s
+  progress lines, including the worker's per-step lines reaching the main
+  process.
+- `test_progress_log.py` - `core/progress_log.py`: `StageTimer`'s step and
+  total lines, and worker CALM/MDAnalysis records reaching the main
+  process's handlers through `WorkerLogForwarding` at the main process's
+  level.
 - `test_fourier_sft.py` - `SFT.write`/`SFT.from_directory` (the `--sft`
   load path).
 - `test_leaflet.py` - the leaflet-detection/tracking algorithm
@@ -28,9 +34,14 @@ pytest
   including rejecting a root only found via a widened bracket.
 - `test_analyze_rotation.py` - the rotation path in `analyze/analyze.py`.
 - `test_argument_parser.py` - `write_replay_file` and replay-checksum
-  verification, `--Remove-TMD` parsing/validation, and the
+  verification, `--Remove-TMD` parsing/validation, the
   `--lipids RESNAME[:NAME1,NAME2,...]` token validator
-  (`lipids_species_token`).
+  (`lipids_species_token`), and the console log level holding inside
+  tqdm's `logging_redirect_tqdm`.
+- `test_spinner.py` - `core/spinner.py`: the single plain line off a
+  terminal, the `| / - \` cycle drawn in place on one, other console
+  output (logging, `print`, stderr) erasing the spinner line first, and
+  `stop` handing the streams back.
 - `test_calibrate.py` - the `calibrate` CLI scaffold.
 - `test_headgroup.py` - forcefield-agnostic, bond-graph-based headgroup
   detection (`core/headgroup.py`): ring contraction, hub/branch

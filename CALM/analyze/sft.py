@@ -11,6 +11,8 @@ import MDAnalysis as mda
 from ..core import argument_parser as arg_helper
 from ..core.fourier_sft import SFT
 from ..core.manual import add_manual
+from ..core.progress_log import StageTimer
+from ..core.spinner import preparation_spinner
 
 logger = logging.getLogger(__name__)
 
@@ -66,17 +68,22 @@ def sft(args: list[str]) -> None:
         console_level=logging.INFO if ns.loud else logging.WARNING,
     )
 
+    preparation_spinner.start()
     if ns.clear:
         arg_helper.clear_output_directory(ns.out)
 
     try:
         start = time.perf_counter()
+        timer = StageTimer(logger, "preparation")
         universe = mda.Universe(Path(ns.structure), Path(ns.trajectory))
+        timer.step(f"universe loaded ({universe.atoms.n_atoms} atoms, {universe.trajectory.n_frames} frames)")
         build_sft(ns, universe)
         print(f"Execution with {ns.Workers} Workers took {round(time.perf_counter()-start,2)} seconds.")
     except Exception as e:
         logger.error(f"Error: {e}")
         raise
+    finally:
+        preparation_spinner.stop()
 
 
 if __name__ == "__main__":

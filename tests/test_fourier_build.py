@@ -13,11 +13,14 @@
 - _build_dynamic_leaflet_reference / _dynamic_leaflet_split: dynamic leaflet
   detection matched against a fixed first-frame reference, independent of
   every other frame
+- calc_fourier's progress lines, including the worker's per-step lines
+  forwarded to the main process
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +38,17 @@ from CALM.core.fourier_build import (
     _tmd_threshold,
 )
 from CALM.core.fourier_core import Fourier_Series_Function, resolve_build_gridsize
+
+
+class _RecordList(logging.Handler):
+    """Keeps every record it handles."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
 
 
 def test_tmd_threshold_is_half_the_shortest_wavelength() -> None:
@@ -528,11 +542,37 @@ def test_calc_fourier_runs_end_to_end_with_a_dynamic_selection(tmp_path: Path) -
         tmd_proximity_multiple=2.0,
     )
 
-    fb.calc_fourier(args, mda.Universe(str(gro_path)))
+    calm_logger = logging.getLogger("CALM")
+    saved = (calm_logger.level, list(calm_logger.handlers), calm_logger.propagate)
+    records = _RecordList()
+    try:
+        calm_logger.handlers = [records]
+        calm_logger.setLevel(logging.INFO)
+        calm_logger.propagate = False
+        fb.calc_fourier(args, mda.Universe(str(gro_path)))
+    finally:
+        calm_logger.setLevel(saved[0])
+        calm_logger.handlers = saved[1]
+        calm_logger.propagate = saved[2]
 
     assert (out_dir / "raw_sft" / "0_A_mn.npy").exists()
     assert (out_dir / "raw_sft" / "0_q_mn.npy").exists()
     assert (out_dir / "raw_sft" / "0_dimensions.npy").exists()
+
+    # The worker's per-step progress lines reach the main process's CALM handlers.
+    messages = [record.getMessage() for record in records.records]
+    worker_pid = next(record.process for record in records.records if record.getMessage().startswith("frame 0:"))
+    assert worker_pid != os.getpid()
+    for prefix in (
+        "preparation: 1 frames to process",
+        "preparation: leaflet reference built from frame 0",
+        f"worker {worker_pid}: universe loaded in ",
+        f"frame 0: read by worker {worker_pid} in ",
+        "frame 0: leaflets split (100 upper, 100 lower atoms) in ",
+        "frame 0: surfaces fitted (Nx=",
+        "frame 0: written in ",
+    ):
+        assert any(message.startswith(prefix) for message in messages), prefix
 
 
 def test_calc_fourier_auto_selects_lambda_when_none_given(tmp_path: Path, caplog: Any) -> None:

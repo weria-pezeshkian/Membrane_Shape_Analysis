@@ -27,6 +27,7 @@ from ..core.fourier_build import (
     _init_worker,
     _remove_tmd_hole_mask,
     _worker_state,
+    log_frame_plan,
 )
 from ..core.fourier_core import Fourier_Series_Function, get_fourier_modes, resolve_build_gridsize
 from ..core.headgroup import (
@@ -39,7 +40,9 @@ from ..core.headgroup import (
 )
 from ..core.manual import add_manual
 from ..core.packing import median_multiple_threshold
+from ..core.progress_log import StageTimer, WorkerLogForwarding
 from ..core.rotation import rotated_grid
+from ..core.spinner import preparation_spinner
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +197,7 @@ def _one_lipid_frame(
     )
 
     num_digits = len(str(abs(until)))
+    timer = StageTimer(logger, f"frame {frame}")
     ts = universe.trajectory[frame]
     dimensions = ts.dimensions
     Lx, Ly = dimensions[0], dimensions[1]
@@ -210,9 +214,11 @@ def _one_lipid_frame(
         Path(out_dir) / f"{frame:0{num_digits}d}_dimensions.npy",
         np.asarray(dimensions[:3], dtype=np.float64),
     )
+    timer.step(f"read by worker {os.getpid()}")
 
     if dynamic_select:
         layer_group, layer_group_2 = _dynamic_leaflet_groups(universe, dimensions)
+        timer.step(f"leaflets split ({len(layer_group)} upper, {len(layer_group_2)} lower atoms)")
 
     theta = 0.0
     if rotation_and_center is not None:
@@ -220,6 +226,7 @@ def _one_lipid_frame(
         if rotation_and_center.rotate:
             rotation_and_center._get_vec(base=False)
             theta = rotation_and_center._get_rotation_angle()
+        timer.step("centered" + (" and rotation measured" if rotation_and_center.rotate else ""))
 
     Nx_modes, Ny_modes = get_fourier_modes(dimensions[:3], lambda_x=Nx, lambda_y=Ny, diagnostics=diagnostics)
 
@@ -232,6 +239,7 @@ def _one_lipid_frame(
 
     area_upper = _true_surface_area(fourier_upper, X, Y, cell_area)
     area_lower = _true_surface_area(fourier_lower, X, Y, cell_area)
+    timer.step(f"surfaces fitted (Nx={Nx_modes}, Ny={Ny_modes}) and their areas computed")
 
     # Hoisted above the per-species loop (a pure reorder - this block doesn't
     # depend on anything the loop produces) so valid_upper/valid_lower are
@@ -245,6 +253,7 @@ def _one_lipid_frame(
         )
         valid_upper = ~hole_mask[0]
         valid_lower = ~hole_mask[1]
+        timer.step(f"--Remove-TMD hole mask built on a {X.shape[1]} x {X.shape[0]} grid")
     else:
         valid_upper = np.ones(X.shape, dtype=bool)
         valid_lower = np.ones(X.shape, dtype=bool)
@@ -332,6 +341,10 @@ def _one_lipid_frame(
             curvature_preference[i, 1] = d_lower.mean()
             curvature_sum[i, 1] = d_lower.sum()
             curvature_sum_sq[i, 1] = float(np.sum(d_lower ** 2))
+    timer.step(
+        f"{int(counts_upper.sum())} upper and {int(counts_lower.sum())} lower lipids of {len(species)} species "
+        "assigned to leaflets and their curvature sampled"
+    )
 
     # Always built on the raw (X, Y) grid, feeding area_per_lipid only -
     # this is what keeps --rotate from touching area_per_lipid.csv at all.
@@ -350,6 +363,7 @@ def _one_lipid_frame(
             frac = fractions[i][valid_mask]
             area_per_lipid[i, leaflet_idx, 0] = float((frac * cell_area).sum() / counts[i])
             area_per_lipid[i, leaflet_idx, 1] = float((frac * area_curved[valid_mask]).sum() / counts[i])
+    timer.step("lipid fractions and area per lipid computed")
 
     if theta != 0.0:
         # A second, rotation-aligned pass for the saved spatial output only -
@@ -369,6 +383,7 @@ def _one_lipid_frame(
                 remove_tmd, rotation_and_center, universe, layer_group, layer_group_2,
                 fourier_upper, fourier_lower, X_out, Y_out, Lx, Ly, Nx_modes, Ny_modes, tmd_proximity_multiple,
             )
+        timer.step("rotated output grid filled")
     else:
         out_fractions_upper, out_fractions_lower = fractions_upper, fractions_lower
         out_hole_mask = hole_mask
@@ -396,6 +411,7 @@ def _one_lipid_frame(
         # Cell-indexed triangle info alongside it - see
         # core/fourier_build.py's _remove_tmd_hole_mask docstring.
         np.save(out / f"{frame:0{num_digits}d}_hole_corner.npy", out_hole_corner)
+    timer.finish("written")
 
     return {"frame": frame, "diagnostics": diagnostics}
 
@@ -613,6 +629,7 @@ def calc_lipids(args: argparse.Namespace, u: mda.Universe) -> None:
         u.trajectory[frames[0]]
         Nx_for_grid, Ny_for_grid = get_fourier_modes(u.dimensions[:3], args.lambda_x, args.lambda_y)
         args.gridsize = resolve_build_gridsize(None, Nx_for_grid, Ny_for_grid)
+    log_frame_plan(frames, args.Step, args.gridsize, args.Workers)
 
     Path(args.out, "lipid_species.txt").write_text("\n".join(species) + "\n")
     # 'analyze lipids' has no SFT/q_mn.npy to smuggle a rotation signal
@@ -629,12 +646,14 @@ def calc_lipids(args: argparse.Namespace, u: mda.Universe) -> None:
             u, frames[0], dynamic_selection, args.min_balance, args.margin
         )
 
-    with ProcessPoolExecutor(
+    # The spinner thread ends before the pool forks its workers.
+    preparation_spinner.stop()
+    with WorkerLogForwarding() as log_forwarding, ProcessPoolExecutor(
         max_workers=args.Workers,
         initializer=_init_worker,
         initargs=(
             args.structure, args.trajectory, ndx_groups, dynamic_select, dynamic_ref,
-            args.center, args.rotation_direction, args.rotate,
+            args.center, args.rotation_direction, args.rotate, log_forwarding.queue, log_forwarding.levels,
         ),
     ) as ex:
         fn = partial(_one_lipid_frame,
@@ -652,6 +671,9 @@ def calc_lipids(args: argparse.Namespace, u: mda.Universe) -> None:
                     )
 
         futures = [ex.submit(fn, x) for x in frames]
+        # Under the fork start method the first submit forks every worker;
+        # the listener thread starts after the submits.
+        log_forwarding.start()
         # logging_redirect_tqdm only patches the loggers passed to it - the
         # console handler that actually prints logger.warning/.info below
         # lives on the "CALM" logger itself (attach_replay_log_handler), not
@@ -736,17 +758,22 @@ def lipids(args: list[str]) -> None:
         console_level=logging.INFO if ns.loud else logging.WARNING,
     )
 
+    preparation_spinner.start()
     if ns.clear:
         arg_helper.clear_output_directory(ns.out)
 
     try:
         start = time.perf_counter()
+        timer = StageTimer(logger, "preparation")
         universe = mda.Universe(Path(ns.structure), Path(ns.trajectory))
+        timer.step(f"universe loaded ({universe.atoms.n_atoms} atoms, {universe.trajectory.n_frames} frames)")
         calc_lipids(ns, universe)
         print(f"Execution with {ns.Workers} Workers took {round(time.perf_counter()-start,2)} seconds.")
     except Exception as e:
         logger.error(f"Error: {e}")
         raise
+    finally:
+        preparation_spinner.stop()
 
 
 if __name__ == "__main__":

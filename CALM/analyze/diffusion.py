@@ -34,6 +34,7 @@ from ..core.fourier_build import (
     _init_worker,
     _remove_tmd_hole_mask,
     _worker_state,
+    log_frame_plan,
 )
 from ..core.fourier_core import (
     Fourier_Series_Function,
@@ -51,7 +52,9 @@ from ..core.headgroup import (
 )
 from ..core.manual import add_manual
 from ..core.packing import median_multiple_threshold
+from ..core.progress_log import StageTimer, WorkerLogForwarding
 from ..core.rotation import lookup_mask_at_point
+from ..core.spinner import preparation_spinner
 from .lipids import _assign_nearest_leaflet
 
 logger = logging.getLogger(__name__)
@@ -245,15 +248,18 @@ def _one_diffusion_frame(
     layer_group_2 = cast(mda.core.groups.AtomGroup, _worker_state["layer_group_2"])
 
     num_digits = len(str(abs(until)))
+    timer = StageTimer(logger, f"frame {frame}")
     ts = universe.trajectory[frame]
     dimensions = ts.dimensions
     Lx, Ly = dimensions[0], dimensions[1]
 
     out = Path(out_dir)
     np.save(out / f"{frame:0{num_digits}d}_dimensions.npy", np.asarray(dimensions[:3], dtype=np.float64))
+    timer.step(f"read by worker {os.getpid()}")
 
     if dynamic_select:
         layer_group, layer_group_2 = _dynamic_leaflet_groups(universe, dimensions)
+        timer.step(f"leaflets split ({len(layer_group)} upper, {len(layer_group_2)} lower atoms)")
 
     Nx_modes, Ny_modes = get_fourier_modes(dimensions[:3], lambda_x=Nx, lambda_y=Ny, diagnostics=diagnostics)
     fourier_upper, _ = _fourier_by_layer(
@@ -262,6 +268,7 @@ def _one_diffusion_frame(
     fourier_lower, _ = _fourier_by_layer(
         layer_group_2, dimensions[:3], Nx_modes, Ny_modes, regularize=regularize, diagnostics=diagnostics
     )
+    timer.step(f"surfaces fitted (Nx={Nx_modes}, Ny={Ny_modes})")
 
     xy_parts: list[np.ndarray] = []
     z_parts: list[np.ndarray] = []
@@ -280,6 +287,7 @@ def _one_diffusion_frame(
     else:
         leaflet = _assign_nearest_leaflet(xy, z, fourier_upper, fourier_lower, tmd_far_multiple)
         surface_upper, surface_lower = fourier_upper.Anm, fourier_lower.Anm
+    timer.step(f"{len(leaflet)} tracked points assigned")
 
     if remove_tmd:
         x = np.linspace(0, Lx, gridsize, endpoint=False)
@@ -292,6 +300,7 @@ def _one_diffusion_frame(
         in_hole_upper = lookup_mask_at_point(hole_mask[0], xy[:, 0], xy[:, 1], Lx, Ly)
         in_hole_lower = lookup_mask_at_point(hole_mask[1], xy[:, 0], xy[:, 1], Lx, Ly)
         in_hole = np.where(leaflet == 1, in_hole_upper, in_hole_lower)
+        timer.step(f"--Remove-TMD hole mask built on a {gridsize} x {gridsize} grid")
     else:
         in_hole = np.zeros(len(leaflet), dtype=bool)
 
@@ -300,6 +309,7 @@ def _one_diffusion_frame(
         out / f"{frame:0{num_digits}d}_diffusion_surface.npy",
         np.stack([surface_upper, surface_lower], axis=0),
     )
+    timer.finish("written")
 
     return {"frame": frame, "diagnostics": diagnostics}
 
@@ -711,6 +721,7 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
         u.trajectory[frames[0]]
         Nx_for_grid, Ny_for_grid = get_fourier_modes(u.dimensions[:3], args.lambda_x, args.lambda_y)
         args.gridsize = resolve_build_gridsize(None, Nx_for_grid, Ny_for_grid)
+    log_frame_plan(frames, args.Step, args.gridsize, args.Workers)
 
     dynamic_ref = None
     if dynamic_select:
@@ -719,10 +730,15 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
             u, frames[0], dynamic_selection, args.min_balance, args.margin
         )
 
-    with ProcessPoolExecutor(
+    # The spinner thread ends before the pool forks its workers.
+    preparation_spinner.stop()
+    with WorkerLogForwarding() as log_forwarding, ProcessPoolExecutor(
         max_workers=args.Workers,
         initializer=_init_worker,
-        initargs=(args.structure, args.trajectory, ndx_groups, dynamic_select, dynamic_ref, None, None, False),
+        initargs=(
+            args.structure, args.trajectory, ndx_groups, dynamic_select, dynamic_ref, None, None, False,
+            log_forwarding.queue, log_forwarding.levels,
+        ),
     ) as ex:
         fn = partial(
             _one_diffusion_frame,
@@ -741,6 +757,9 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
         )
 
         futures = [ex.submit(fn, x) for x in frames]
+        # Under the fork start method the first submit forks every worker;
+        # the listener thread starts after the submits.
+        log_forwarding.start()
         with logging_redirect_tqdm(loggers=[logging.getLogger("CALM")]):
             for future in tqdm(futures, desc="fitting surfaces"):
                 result: _DiffusionFrameResult = future.result()  # surfaces exceptions raised in worker processes
@@ -749,7 +768,9 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
                     log_fn = logger.warning if level == "warning" else logger.info
                     log_fn(f"frame {frame_num}: {message}")
 
+    timer = StageTimer(logger, "diffusion")
     _extract_whole_continuous_positions(args.structure, args.trajectory, blocks, frames, args.out, Until)
+    timer.step(f"whole, continuous positions of {len(tracked_points)} tracked points extracted over {len(frames)} frames")
 
     dt = float(u.trajectory.dt) * args.Step
     _finalize_diffusion(
@@ -757,6 +778,7 @@ def calc_diffusion(args: argparse.Namespace, u: mda.Universe) -> None:
         args.min_segment_fraction, args.max_tau_fraction, args.fit_tau_min_fraction, args.fit_tau_max_fraction,
         force_middle=args.force_middle, project=args.project,
     )
+    timer.finish("points projected, segments built and diffusion coefficients fitted")
 
 
 def _build_diffusion_parser() -> argparse.ArgumentParser:
@@ -887,17 +909,22 @@ def diffusion(args: list[str]) -> None:
         console_level=logging.INFO if ns.loud else logging.WARNING,
     )
 
+    preparation_spinner.start()
     if ns.clear:
         arg_helper.clear_output_directory(ns.out)
 
     try:
         start = time.perf_counter()
+        timer = StageTimer(logger, "preparation")
         universe = mda.Universe(Path(ns.structure), Path(ns.trajectory))
+        timer.step(f"universe loaded ({universe.atoms.n_atoms} atoms, {universe.trajectory.n_frames} frames)")
         calc_diffusion(ns, universe)
         print(f"Execution with {ns.Workers} Workers took {round(time.perf_counter()-start,2)} seconds.")
     except Exception as e:
         logger.error(f"Error: {e}")
         raise
+    finally:
+        preparation_spinner.stop()
 
 
 if __name__ == "__main__":
