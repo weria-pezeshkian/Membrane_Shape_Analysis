@@ -10,8 +10,8 @@ from scipy.interpolate import RectBivariateSpline
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from ..core.curvature import _thickness_root, shape_operator_curvatures
-from ..core.fourier_core import Fourier_Series_Function, get_fourier_modes, resolve_build_gridsize
+from ..core.curvature import curvatures_from_derivatives, thickness_roots
+from ..core.fourier_core import Fourier_Series_Function, evaluate_surfaces, get_fourier_modes, resolve_build_gridsize
 from ..core.fourier_sft import SFT
 from ..core.progress_log import StageTimer
 from ..core.rotation import recover_rotation_angle, rotated_grid
@@ -158,9 +158,18 @@ def analysis(
                 theta = 0.0
                 X_eval, Y_eval = X, Y
 
-            if "Z_fitted" in methods or "thickness" in methods:
-                Z_fitted_1 = fourier0.Z(X_eval, Y_eval)
-                Z_fitted_2 = fourier1.Z(X_eval, Y_eval)
+            # One pass over the modes gives the upper and lower heights and
+            # the derivatives of all three surfaces that the methods use.
+            need_heights = "Z_fitted" in methods or "thickness" in methods
+            need_curvatures = any(m in methods for m in ("mean", "gaussian", "principal", "principal_directions"))
+            heights, derivatives = evaluate_surfaces(
+                [fourier0, fourier1] if need_heights else [],
+                [fourier0, fourier1, fourier2] if need_curvatures else [],
+                X_eval, Y_eval,
+            )
+
+            if need_heights:
+                Z_fitted_1, Z_fitted_2 = heights
                 Z_fitted_vmd = (Z_fitted_1 + Z_fitted_2) / 2
                 Z_fitted = np.stack([Z_fitted_1, Z_fitted_2, Z_fitted_vmd], axis=0)
 
@@ -183,27 +192,17 @@ def analysis(
                     N = np.stack((Nx_arr, Ny_arr, Nz_arr), axis=-1)
                     N /= np.linalg.norm(N, axis=-1, keepdims=True)
 
-                    thickness_map = np.full_like(Z_fitted_vmd, np.nan, dtype=float)
-
                     t_max_base = np.nanmax(np.abs(Z_fitted_1 - Z_fitted_2)) * 2
-                    n_failed = 0
-                    for i in range(X.shape[0]):
-                        for j in range(X.shape[1]):
-                            x0, y0, z0 = X[i, j], Y[i, j], Z_fitted_vmd[i, j]
-                            nvecx, nvecy, nvecz = N[i, j]
-                            Lx, Ly = dimensions[:3][0], dimensions[:3][1]
-
-                            l1 = _thickness_root(
-                                interp_upper, x0, y0, z0, nvecx, nvecy, nvecz, Lx, Ly, t_max_base, upper=True
-                            )
-                            l2 = _thickness_root(
-                                interp_lower, x0, y0, z0, nvecx, nvecy, nvecz, Lx, Ly, t_max_base, upper=False
-                            )
-
-                            if l1 is None or l2 is None:
-                                n_failed += 1
-                                continue
-                            thickness_map[i, j] = l1 - l2
+                    # Every grid point's normal ray, searched for its upper and
+                    # lower crossing; NaN marks a point without one.
+                    rays = (
+                        X, Y, Z_fitted_vmd, N[..., 0], N[..., 1], N[..., 2],
+                        dimensions[:3][0], dimensions[:3][1], t_max_base,
+                    )
+                    l1 = thickness_roots(interp_upper, *rays, upper=True)
+                    l2 = thickness_roots(interp_lower, *rays, upper=False)
+                    thickness_map = l1 - l2
+                    n_failed = int(np.count_nonzero(np.isnan(thickness_map)))
 
                     if rotated:
                         thickness_map = circle_cutter(thickness_map, dimensions)
@@ -217,15 +216,16 @@ def analysis(
                             "distance; left as NaN there."
                         )
 
-            if any(m in methods for m in ("mean", "gaussian", "principal", "principal_directions")):
+            if need_curvatures:
                 # H, K, k1, k2 are rotation-invariant scalars: evaluating at
                 # (X_eval, Y_eval) directly gives the rotated surface's value at
                 # output position (X, Y). dirs1/dirs2 are direction vectors and
                 # get an extra +theta rotation to express them in the
                 # rotated/aligned frame's basis.
-                H1, K1, k1_1, k2_1, dirs1_1, dirs2_1 = shape_operator_curvatures(fourier0, X_eval, Y_eval)
-                H2, K2, k1_2, k2_2, dirs1_2, dirs2_2 = shape_operator_curvatures(fourier1, X_eval, Y_eval)
-                Hmid, Kmid, k1_mid, k2_mid, dirs1_mid, dirs2_mid = shape_operator_curvatures(fourier2, X_eval, Y_eval)
+                upper, lower, middle = derivatives
+                H1, K1, k1_1, k2_1, dirs1_1, dirs2_1 = curvatures_from_derivatives(*upper, X_eval.dtype)
+                H2, K2, k1_2, k2_2, dirs1_2, dirs2_2 = curvatures_from_derivatives(*lower, X_eval.dtype)
+                Hmid, Kmid, k1_mid, k2_mid, dirs1_mid, dirs2_mid = curvatures_from_derivatives(*middle, X_eval.dtype)
 
                 if theta != 0.0:
                     dirs1_1 = _rotate_direction_vectors(dirs1_1, theta)

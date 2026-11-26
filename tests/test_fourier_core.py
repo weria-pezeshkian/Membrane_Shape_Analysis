@@ -1,4 +1,4 @@
-"""Characterization tests for Fourier_Series_Function (representation + evaluation only) and Fourier_Point_Evaluator."""
+"""Characterization tests for Fourier_Series_Function (representation + evaluation only), evaluate_surfaces and Fourier_Point_Evaluator."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from CALM.core.fourier_core import (
     Fourier_Point_Evaluator,
     Fourier_Series_Function,
     average_coefficients,
+    evaluate_surfaces,
     get_fourier_modes,
     resolve_build_gridsize,
 )
@@ -105,6 +106,33 @@ def test_derivatives_match_the_five_separate_methods_bit_for_bit(dtype: type) ->
     for got, expected in zip(combined, separate, strict=True):
         assert got.dtype == expected.dtype
         assert np.array_equal(got, expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(("n_heights", "n_derivatives"), [(2, 3), (2, 0), (0, 3)])
+def test_evaluate_surfaces_matches_z_and_derivatives_bit_for_bit(dtype: type, n_heights: int, n_derivatives: int) -> None:
+    # Three surfaces of one box, as analyze's upper, lower and middle surfaces are.
+    rng = np.random.default_rng(5)
+    surfaces = []
+    for _ in range(3):
+        f = Fourier_Series_Function(dtype(150.0), dtype(130.0), 4, 3)
+        f.setAnm(rng.normal(0.0, 3.0, size=f.Anm.shape))
+        surfaces.append(f)
+    X = rng.uniform(0.0, 150.0, size=(20, 20)).astype(dtype)
+    Y = rng.uniform(0.0, 130.0, size=(20, 20)).astype(dtype)
+
+    heights, derivatives = evaluate_surfaces(surfaces[:n_heights], surfaces[:n_derivatives], X, Y)
+
+    assert len(heights) == n_heights
+    assert len(derivatives) == n_derivatives
+    for surface, got in zip(surfaces, heights, strict=False):
+        expected = surface.Z(X, Y)
+        assert got.dtype == expected.dtype
+        assert got.tobytes() == expected.tobytes()
+    for surface, got_five in zip(surfaces, derivatives, strict=False):
+        for got, expected in zip(got_five, surface.derivatives(X, Y), strict=True):
+            assert got.dtype == expected.dtype
+            assert got.tobytes() == expected.tobytes()
 
 
 def test_average_coefficients() -> None:

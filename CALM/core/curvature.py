@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -7,6 +9,11 @@ from scipy.interpolate import RectBivariateSpline
 from scipy.optimize import brentq
 
 from .fourier_core import Fourier_Series_Function
+
+# scipy.optimize.brentq's default xtol, rtol and maxiter.
+BRENTQ_XTOL = 2e-12
+BRENTQ_RTOL = 4 * np.finfo(float).eps
+BRENTQ_MAXITER = 100
 
 
 def _unit_tangents(vecs: np.ndarray, fx: np.ndarray, fy: np.ndarray) -> np.ndarray:
@@ -36,8 +43,13 @@ def shape_operator_curvatures(
         k1, k2: principal curvatures, ordered k1 >= k2, in X's dtype
         dirs1, dirs2: principal directions as unit 3D tangent vectors on the surface, float64
     """
-    fx, fy, fxx, fyy, fxy = surface.derivatives(X, Y)
+    return curvatures_from_derivatives(*surface.derivatives(X, Y), X.dtype)
 
+
+def curvatures_from_derivatives(
+    fx: np.ndarray, fy: np.ndarray, fxx: np.ndarray, fyy: np.ndarray, fxy: np.ndarray, dtype: np.dtype
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """`shape_operator_curvatures` from the surface's (Zx, Zy, Zxx, Zyy, Zxy); k1, k2 in `dtype`."""
     # First fundamental form
     E = 1 + fx**2
     F = fx * fy
@@ -63,8 +75,8 @@ def shape_operator_curvatures(
     # Index of each point's smaller (k2) and larger (k1) eigenvalue; equal values keep index order, as np.argsort does.
     low = (vals[..., 0] > vals[..., 1]).astype(np.intp)
     high = 1 - low
-    k2 = np.take_along_axis(vals, low[..., None], axis=-1)[..., 0].astype(X.dtype)
-    k1 = np.take_along_axis(vals, high[..., None], axis=-1)[..., 0].astype(X.dtype)
+    k2 = np.take_along_axis(vals, low[..., None], axis=-1)[..., 0].astype(dtype)
+    k1 = np.take_along_axis(vals, high[..., None], axis=-1)[..., 0].astype(dtype)
     # Eigenvectors are the columns of vecs, so the index selects along the last axis.
     vecs2 = np.take_along_axis(vecs, low[..., None, None], axis=-1)[..., 0]
     vecs1 = np.take_along_axis(vecs, high[..., None, None], axis=-1)[..., 0]
@@ -198,6 +210,153 @@ def _thickness_root(
         except ValueError:
             t_max *= 2
     return None
+
+
+def brentq_per_point(
+    residual: Callable[[np.ndarray, np.ndarray], np.ndarray], xa: np.ndarray, xb: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Brent's method on many independent brackets [xa[k], xb[k]] at once.
+
+    `residual(t, idx)` returns problem idx[k]'s residual at t[k]. Each problem
+    takes the steps of scipy.optimize.brentq's C routine with its default
+    tolerances, one array operation per statement of that routine, so every
+    root equals brentq's bit for bit.
+
+    Returns (roots, found). found[k] is False where brentq raises ValueError
+    (no sign change between xa[k] and xb[k], or a NaN residual), and roots[k]
+    is NaN there. Raises RuntimeError where brentq does: a problem still
+    unconverged after BRENTQ_MAXITER iterations.
+    """
+    roots = np.full(xa.size, np.nan)
+    found = np.zeros(xa.size, dtype=bool)
+    idx = np.arange(xa.size)
+    xpre = np.asarray(xa, dtype=float)
+    xcur = np.asarray(xb, dtype=float)
+    fpre = residual(xpre, idx)
+    fcur = residual(xcur, idx)
+    evaluated = ~(np.isnan(fpre) | np.isnan(fcur))
+    at_pre = evaluated & (fpre == 0)
+    at_cur = evaluated & ~at_pre & (fcur == 0)
+    roots[at_pre] = xpre[at_pre]
+    roots[at_cur] = xcur[at_cur]
+    found[at_pre | at_cur] = True
+
+    active = evaluated & ~at_pre & ~at_cur & (np.signbit(fpre) != np.signbit(fcur))
+    idx = idx[active]
+    xpre, xcur, fpre, fcur = xpre[active], xcur[active], fpre[active], fcur[active]
+    xblk = np.zeros(idx.size)
+    fblk = np.zeros(idx.size)
+    spre = np.zeros(idx.size)
+    scur = np.zeros(idx.size)
+    # Both step formulas are computed for every problem and np.where keeps the
+    # one brentq takes, so the other may divide by zero without effect.
+    with np.errstate(all="ignore"):
+        for _ in range(BRENTQ_MAXITER):
+            if idx.size == 0:
+                break
+            bracket = (fpre != 0) & (fcur != 0) & (np.signbit(fpre) != np.signbit(fcur))
+            xblk = np.where(bracket, xpre, xblk)
+            fblk = np.where(bracket, fpre, fblk)
+            step = xcur - xpre
+            spre = np.where(bracket, step, spre)
+            scur = np.where(bracket, step, scur)
+
+            swap = np.abs(fblk) < np.abs(fcur)
+            xpre = np.where(swap, xcur, xpre)
+            xcur = np.where(swap, xblk, xcur)
+            xblk = np.where(swap, xpre, xblk)
+            fpre = np.where(swap, fcur, fpre)
+            fcur = np.where(swap, fblk, fcur)
+            fblk = np.where(swap, fpre, fblk)
+
+            delta = (BRENTQ_XTOL + BRENTQ_RTOL * np.abs(xcur)) / 2
+            sbis = (xblk - xcur) / 2
+            converged = (fcur == 0) | (np.abs(sbis) < delta)
+            roots[idx[converged]] = xcur[converged]
+            found[idx[converged]] = True
+            going = ~converged
+            idx = idx[going]
+            xpre, xcur, xblk = xpre[going], xcur[going], xblk[going]
+            fpre, fcur, fblk = fpre[going], fcur[going], fblk[going]
+            spre, scur, delta, sbis = spre[going], scur[going], delta[going], sbis[going]
+
+            interpolate = (np.abs(spre) > delta) & (np.abs(fcur) < np.abs(fpre))
+            secant = -fcur * (xcur - xpre) / (fcur - fpre)
+            dpre = (fpre - fcur) / (xpre - xcur)
+            dblk = (fblk - fcur) / (xblk - xcur)
+            inverse_quadratic = -fcur * (fblk * dblk - fpre * dpre) / (dblk * dpre * (fblk - fpre))
+            stry = np.where(xpre == xblk, secant, inverse_quadratic)
+            limit_spre = np.abs(spre)
+            limit_sbis = 3 * np.abs(sbis) - delta
+            short = interpolate & (2 * np.abs(stry) < np.where(limit_spre < limit_sbis, limit_spre, limit_sbis))
+            spre = np.where(short, scur, sbis)
+            scur = np.where(short, stry, sbis)
+
+            xpre = xcur
+            fpre = fcur
+            xcur = np.where(np.abs(scur) > delta, xcur + scur, xcur + np.where(sbis > 0, delta, -delta))
+            fcur = residual(xcur, idx)
+            evaluated = ~np.isnan(fcur)
+            idx = idx[evaluated]
+            xpre, xcur, xblk = xpre[evaluated], xcur[evaluated], xblk[evaluated]
+            fpre, fcur, fblk = fpre[evaluated], fcur[evaluated], fblk[evaluated]
+            spre, scur = spre[evaluated], scur[evaluated]
+    if idx.size:
+        raise RuntimeError(f"Failed to converge after {BRENTQ_MAXITER} iterations")
+    return roots, found
+
+
+def _ray_residuals(
+    interp: RectBivariateSpline,
+    mx: np.ndarray, my: np.ndarray, mz: np.ndarray,
+    nx: np.ndarray, ny: np.ndarray, nz: np.ndarray,
+    Lx: float, Ly: float,
+    t: np.ndarray, idx: np.ndarray,
+) -> np.ndarray:
+    """`f` at t[k] on the normal ray of point idx[k], all points in one spline call.
+
+    With float64 normals every operation has `f`'s dtype, so each value
+    equals `f`'s bit for bit.
+    """
+    xq = np.mod(mx[idx] + t * nx[idx], Lx)
+    yq = np.mod(my[idx] + t * ny[idx], Ly)
+    zq = mz[idx] + t * nz[idx]
+    return zq - interp(yq, xq, grid=False)
+
+
+def thickness_roots(
+    interp: RectBivariateSpline,
+    mx: np.ndarray, my: np.ndarray, mz: np.ndarray,
+    nx: np.ndarray, ny: np.ndarray, nz: np.ndarray,
+    Lx: float, Ly: float,
+    t_max_base: float,
+    upper: bool,
+) -> np.ndarray:
+    """`_thickness_root` for every point of the (equal-shape) arrays, NaN where it returns None.
+
+    Each bracket width is searched by `brentq_per_point` for all points
+    still without a result, so every root equals `_thickness_root`'s bit for
+    bit. `nx`, `ny`, `nz` are float64.
+    """
+    shape = np.shape(mx)
+    mx, my, mz, nx, ny, nz = (np.ravel(a) for a in (mx, my, mz, nx, ny, nz))
+    result = np.full(mx.size, np.nan)
+    pending = np.arange(mx.size)
+    t_max = t_max_base
+    for _ in range(4):
+        if pending.size == 0:
+            break
+        residual = partial(
+            _ray_residuals, interp,
+            mx[pending], my[pending], mz[pending], nx[pending], ny[pending], nz[pending], Lx, Ly,
+        )
+        far = np.full(pending.size, t_max, dtype=float)
+        zero = np.zeros(pending.size)
+        roots, found = brentq_per_point(residual, zero, far) if upper else brentq_per_point(residual, -far, zero)
+        result[pending[found]] = np.where(np.abs(roots[found]) <= t_max_base, roots[found], np.nan)
+        pending = pending[~found]
+        t_max *= 2
+    return result.reshape(shape)
 
 
 if __name__ == "__main__":

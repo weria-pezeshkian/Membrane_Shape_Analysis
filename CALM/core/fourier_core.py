@@ -195,6 +195,45 @@ class Fourier_Series_Function:
         return gx, gy, gxx, gyy, gxy
 
 
+def evaluate_surfaces(
+    height_surfaces: Sequence[Fourier_Series_Function],
+    derivative_surfaces: Sequence[Fourier_Series_Function],
+    x: np.ndarray,
+    y: np.ndarray,
+) -> tuple[list[np.ndarray], list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    """`Z` of each height surface and `derivatives` of each derivative surface at (x, y).
+
+    All surfaces share one box and mode count, so each mode's phase, cos and
+    sin are computed once and used in every sum. Every sum takes the terms
+    and mode order of its own method, so results are bit-identical to it.
+    """
+    first = [*height_surfaces, *derivative_surfaces][0]
+    heights = [np.zeros_like(x, dtype=float) for _ in height_surfaces]
+    sums = [
+        (np.zeros_like(x), np.zeros_like(y), np.zeros_like(x), np.zeros_like(y), np.zeros_like(y))
+        for _ in derivative_surfaces
+    ]
+    for i in range(-first.Nx, first.Nx + 1):
+        for j in range(-first.Ny, first.Ny + 1):
+            phase = first.q0 * i * x + first.p0 * j * y
+            cos_phase = np.cos(phase)
+            sin_phase = np.sin(phase)
+            cos_plus_sin = cos_phase + sin_phase
+            for surface, g in zip(height_surfaces, heights, strict=True):
+                g += surface.Anm[i + surface.Nx, j + surface.Ny] * cos_plus_sin
+            if not derivative_surfaces:
+                continue
+            cos_minus_sin = cos_phase - sin_phase
+            for surface, (gx, gy, gxx, gyy, gxy) in zip(derivative_surfaces, sums, strict=True):
+                a = surface.Anm[i + surface.Nx, j + surface.Ny]
+                gx += a * surface.q0 * i * cos_minus_sin
+                gy += a * surface.p0 * j * cos_minus_sin
+                gxx -= a * surface.q0 ** 2 * i ** 2 * cos_plus_sin
+                gyy -= a * surface.p0 ** 2 * j ** 2 * cos_plus_sin
+                gxy -= a * surface.q0 * surface.p0 * i * j * cos_plus_sin
+    return heights, sums
+
+
 class Fourier_Point_Evaluator:
     """Z, Zx and Zy of a Fourier_Series_Function at one (x, y) point, all modes evaluated in one array operation.
 
