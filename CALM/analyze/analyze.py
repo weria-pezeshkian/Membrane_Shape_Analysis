@@ -6,12 +6,17 @@ from collections.abc import Sequence
 
 import MDAnalysis as mda
 import numpy as np
-from scipy.interpolate import RectBivariateSpline
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
 from ..core.curvature import curvatures_from_derivatives, thickness_roots
-from ..core.fourier_core import Fourier_Series_Function, evaluate_surfaces, get_fourier_modes, resolve_build_gridsize
+from ..core.fourier_core import (
+    Fourier_Phasor_Evaluator,
+    Fourier_Series_Function,
+    evaluate_surfaces,
+    get_fourier_modes,
+    resolve_build_gridsize,
+)
 from ..core.fourier_sft import SFT
 from ..core.progress_log import StageTimer
 from ..core.rotation import recover_rotation_angle, rotated_grid
@@ -48,23 +53,6 @@ def circle_cutter(arr: np.ndarray, dimensions: np.ndarray) -> np.ndarray:
         arr[~mask] = np.nan
 
     return arr
-
-
-def periodic_gradient(
-    Z: np.ndarray, dx: float, dy: float, periodic_x: bool = True, periodic_y: bool = True
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return (dZ/dy, dZ/dx) of grid Z (axis 0 = y, axis 1 = x), central-differenced with wraparound where periodic."""
-    if periodic_x:
-        dz_dx = (np.roll(Z, -1, axis=1) - np.roll(Z, 1, axis=1)) / (2 * dx)
-    else:
-        dz_dx = np.gradient(Z, dx, axis=1)
-
-    if periodic_y:
-        dz_dy = (np.roll(Z, -1, axis=0) - np.roll(Z, 1, axis=0)) / (2 * dy)
-    else:
-        dz_dy = np.gradient(Z, dy, axis=0)
-
-    return dz_dy, dz_dx
 
 
 def _rotate_direction_vectors(vecs: np.ndarray, angle: float) -> np.ndarray:
@@ -158,15 +146,16 @@ def analysis(
                 theta = 0.0
                 X_eval, Y_eval = X, Y
 
-            # One pass over the modes gives the upper and lower heights and
-            # the derivatives of all three surfaces that the methods use.
-            need_heights = "Z_fitted" in methods or "thickness" in methods
+            # One pass over the modes gives the upper and lower heights for
+            # Z_fitted and the derivatives of all three surfaces for the curvatures.
+            need_heights = "Z_fitted" in methods
             need_curvatures = any(m in methods for m in ("mean", "gaussian", "principal", "principal_directions"))
-            heights, derivatives = evaluate_surfaces(
-                [fourier0, fourier1] if need_heights else [],
-                [fourier0, fourier1, fourier2] if need_curvatures else [],
-                X_eval, Y_eval,
-            )
+            if need_heights or need_curvatures:
+                heights, derivatives = evaluate_surfaces(
+                    [fourier0, fourier1] if need_heights else [],
+                    [fourier0, fourier1, fourier2] if need_curvatures else [],
+                    X_eval, Y_eval,
+                )
 
             if need_heights:
                 Z_fitted_1, Z_fitted_2 = heights
@@ -176,45 +165,44 @@ def analysis(
                 if rotated:
                     Z_fitted = circle_cutter(Z_fitted, dimensions)
 
-                if "Z_fitted" in methods:
-                    np.save(f"{args.out}/{frame:0{num_digits}d}_Z_fitted.npy", Z_fitted / 10)
+                np.save(f"{args.out}/{frame:0{num_digits}d}_Z_fitted.npy", Z_fitted / 10)
 
-                if "thickness" in methods:
-                    interp_upper = RectBivariateSpline(Y[:, 0], X[0, :], Z_fitted_1)
-                    interp_lower = RectBivariateSpline(Y[:, 0], X[0, :], Z_fitted_2)
+            if "thickness" in methods:
+                # Each ray starts on the middle surface at the as-fit point
+                # (X_eval, Y_eval), runs along its normal, and is followed
+                # across the box edges by the periodic Fourier surfaces.
+                upper_surface = Fourier_Phasor_Evaluator(fourier0)
+                lower_surface = Fourier_Phasor_Evaluator(fourier1)
+                z_upper = upper_surface.Z(X_eval, Y_eval)
+                z_lower = lower_surface.Z(X_eval, Y_eval)
+                zx_upper, zy_upper = upper_surface.gradient(X_eval, Y_eval)
+                zx_lower, zy_lower = lower_surface.gradient(X_eval, Y_eval)
+                normals = np.stack(
+                    (-(zx_upper + zx_lower) / 2, -(zy_upper + zy_lower) / 2, np.ones_like(z_upper)), axis=-1
+                )
+                normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
 
-                    dx = dimensions[:3][0] / (X.shape[1] - 1)
-                    dy = dimensions[:3][1] / (Y.shape[0] - 1)
-                    dz_dy, dz_dx = periodic_gradient(Z_fitted_vmd, dx, dy, periodic_x=True, periodic_y=True)
+                t_max_base = np.nanmax(np.abs(z_upper - z_lower)) * 2
+                rays = (
+                    X_eval, Y_eval, (z_upper + z_lower) / 2,
+                    normals[..., 0], normals[..., 1], normals[..., 2], t_max_base,
+                )
+                l1 = thickness_roots(upper_surface.Z, *rays, upper=True)
+                l2 = thickness_roots(lower_surface.Z, *rays, upper=False)
+                thickness_map = l1 - l2
+                n_failed = int(np.count_nonzero(np.isnan(thickness_map)))
 
-                    Nx_arr, Ny_arr = -dz_dx, -dz_dy
-                    Nz_arr = np.ones_like(Z_fitted_vmd)
-                    N = np.stack((Nx_arr, Ny_arr, Nz_arr), axis=-1)
-                    N /= np.linalg.norm(N, axis=-1, keepdims=True)
+                if rotated:
+                    thickness_map = circle_cutter(thickness_map, dimensions)
 
-                    t_max_base = np.nanmax(np.abs(Z_fitted_1 - Z_fitted_2)) * 2
-                    # Every grid point's normal ray, searched for its upper and
-                    # lower crossing; NaN marks a point without one.
-                    rays = (
-                        X, Y, Z_fitted_vmd, N[..., 0], N[..., 1], N[..., 2],
-                        dimensions[:3][0], dimensions[:3][1], t_max_base,
+                np.save(f"{args.out}/{frame:0{num_digits}d}_thickness.npy", thickness_map / 10)
+                if n_failed:
+                    logger.warning(
+                        f"frame {frame}: thickness could not be determined for "
+                        f"{n_failed}/{thickness_map.size} grid points even after widening the "
+                        "search bracket up to 8x, or only found beyond a physically plausible "
+                        "distance; left as NaN there."
                     )
-                    l1 = thickness_roots(interp_upper, *rays, upper=True)
-                    l2 = thickness_roots(interp_lower, *rays, upper=False)
-                    thickness_map = l1 - l2
-                    n_failed = int(np.count_nonzero(np.isnan(thickness_map)))
-
-                    if rotated:
-                        thickness_map = circle_cutter(thickness_map, dimensions)
-
-                    np.save(f"{args.out}/{frame:0{num_digits}d}_thickness.npy", thickness_map / 10)
-                    if n_failed:
-                        logger.warning(
-                            f"frame {frame}: thickness could not be determined for "
-                            f"{n_failed}/{thickness_map.size} grid points even after widening the "
-                            "search bracket up to 8x, or only found beyond a physically plausible "
-                            "distance; left as NaN there."
-                        )
 
             if need_curvatures:
                 # H, K, k1, k2 are rotation-invariant scalars: evaluating at

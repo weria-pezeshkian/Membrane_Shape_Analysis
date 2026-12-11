@@ -24,7 +24,10 @@ CALM analyze full --sft sft_dir -o out_dir [options]
   `-f`/`-s`/`-n`/`--index-file` are not required and no fitting is redone.
 - `--method` - space-separated list of analysis methods to run: `thickness`,
   `Z_fitted`, `mean`, `gaussian`, `principal`, `principal_directions`. If
-  omitted, all methods run.
+  omitted, all methods run. `thickness` is the distance from the lower to
+  the upper fitted surface along the middle surface's normal at each grid
+  point. The normal rays follow the periodic surfaces across the box
+  edges, and with `--rotate` each point is measured at its as-fit position.
 
 ## Leaflet selection
 

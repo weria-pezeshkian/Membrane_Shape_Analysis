@@ -307,36 +307,31 @@ def brentq_per_point(
 
 
 def _ray_residuals(
-    interp: RectBivariateSpline,
+    height: Callable[[np.ndarray, np.ndarray], np.ndarray],
     mx: np.ndarray, my: np.ndarray, mz: np.ndarray,
     nx: np.ndarray, ny: np.ndarray, nz: np.ndarray,
-    Lx: float, Ly: float,
     t: np.ndarray, idx: np.ndarray,
 ) -> np.ndarray:
-    """`f` at t[k] on the normal ray of point idx[k], all points in one spline call.
-
-    With float64 normals every operation has `f`'s dtype, so each value
-    equals `f`'s bit for bit.
-    """
-    xq = np.mod(mx[idx] + t * nx[idx], Lx)
-    yq = np.mod(my[idx] + t * ny[idx], Ly)
-    zq = mz[idx] + t * nz[idx]
-    return zq - interp(yq, xq, grid=False)
+    """Height of the ray point idx[k] at t[k] above `height`'s surface, all points in one call."""
+    return mz[idx] + t * nz[idx] - height(mx[idx] + t * nx[idx], my[idx] + t * ny[idx])
 
 
 def thickness_roots(
-    interp: RectBivariateSpline,
+    height: Callable[[np.ndarray, np.ndarray], np.ndarray],
     mx: np.ndarray, my: np.ndarray, mz: np.ndarray,
     nx: np.ndarray, ny: np.ndarray, nz: np.ndarray,
-    Lx: float, Ly: float,
     t_max_base: float,
     upper: bool,
 ) -> np.ndarray:
-    """`_thickness_root` for every point of the (equal-shape) arrays, NaN where it returns None.
+    """Per point, the signed distance t at which the ray (mx, my, mz) + t*(nx, ny, nz) crosses `height(x, y)`.
 
-    Each bracket width is searched by `brentq_per_point` for all points
-    still without a result, so every root equals `_thickness_root`'s bit for
-    bit. `nx`, `ny`, `nz` are float64.
+    `height` takes and returns arrays and is evaluated at the ray points
+    themselves, so a periodic surface (e.g. `Fourier_Phasor_Evaluator.Z`)
+    is followed across the box edges. The search is `_thickness_root`'s:
+    bracket [0, t_max] (upper) or [-t_max, 0] (lower), t_max doubled up to
+    3 times while no bracket holds a sign change, all points still without
+    a result searched together by `brentq_per_point`. NaN where no bracket
+    holds a root, or where the root lies beyond `t_max_base`.
     """
     shape = np.shape(mx)
     mx, my, mz, nx, ny, nz = (np.ravel(a) for a in (mx, my, mz, nx, ny, nz))
@@ -347,8 +342,7 @@ def thickness_roots(
         if pending.size == 0:
             break
         residual = partial(
-            _ray_residuals, interp,
-            mx[pending], my[pending], mz[pending], nx[pending], ny[pending], nz[pending], Lx, Ly,
+            _ray_residuals, height, mx[pending], my[pending], mz[pending], nx[pending], ny[pending], nz[pending],
         )
         far = np.full(pending.size, t_max, dtype=float)
         zero = np.zeros(pending.size)

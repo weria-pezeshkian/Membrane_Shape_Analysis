@@ -1,11 +1,13 @@
 """Tests for shape_operator_curvatures, f/_thickness_root (the per-point
 brentq root search for a ray-surface intersection along a local normal),
-and brentq_per_point/thickness_roots, which analyze/analyze.py uses to
-compute bilayer thickness for every grid point at once.
+brentq_per_point/thickness_roots, and analyze/analyze.py's bilayer
+thickness, checked against the exact thickness of sinusoidal bilayers
+whose normal rays cross the periodic box edges.
 """
 
 from __future__ import annotations
 
+import argparse
 from functools import partial
 
 import numpy as np
@@ -13,7 +15,7 @@ import pytest
 from scipy.interpolate import RectBivariateSpline
 from scipy.optimize import brentq
 
-from CALM.analyze.analyze import periodic_gradient
+from CALM.analyze.analyze import analysis, circle_cutter
 from CALM.core.curvature import (
     _thickness_root,
     brentq_per_point,
@@ -22,7 +24,9 @@ from CALM.core.curvature import (
     surface_normal,
     thickness_roots,
 )
-from CALM.core.fourier_core import Fourier_Series_Function
+from CALM.core.fourier_core import Fourier_Phasor_Evaluator, Fourier_Series_Function
+from CALM.core.fourier_sft import SFT
+from CALM.core.rotation import rotated_grid
 
 
 def make_surface(
@@ -239,7 +243,9 @@ def test_nearest_surface_intersection_returns_none_when_unreachable() -> None:
     assert t is None
 
 
-def _trig_residual(a: np.ndarray, w: np.ndarray, shift: np.ndarray, nan_above: np.ndarray, t: np.ndarray, idx: np.ndarray) -> np.ndarray:
+def _trig_residual(
+    a: np.ndarray, w: np.ndarray, shift: np.ndarray, nan_above: np.ndarray, t: np.ndarray, idx: np.ndarray
+) -> np.ndarray:
     """Problem idx[k]'s residual at t[k]: a sum of sines plus a slope, NaN above nan_above[idx[k]]."""
     value = shift[idx] + (a[idx] * np.sin(w[idx] * t[:, None])).sum(axis=1) + 0.1 * t
     return np.where(t > nan_above[idx], np.nan, value)
@@ -281,48 +287,123 @@ def test_brentq_per_point_matches_scipy_brentq_bit_for_bit(seed: int) -> None:
     assert 0.3 * n < n_roots < 0.8 * n
 
 
-def _thickness_setup(dtype: type, base_scale: float) -> tuple:
-    """analysis's thickness inputs for a wavy bilayer on a dtype grid."""
-    rng = np.random.default_rng(11)
-    Lx, Ly = dtype(150.0), dtype(130.0)
-    x = np.linspace(0, Lx, 30, endpoint=False)
-    y = np.linspace(0, Ly, 30, endpoint=False)
-    X, Y = np.meshgrid(x, y)
-    heights = []
-    for offset in (20.0, -20.0):
-        surface = Fourier_Series_Function(Lx, Ly, 3, 3)
-        anm = rng.normal(0.0, 1.5, size=surface.Anm.shape)
-        anm[3, 3] = offset
+def _flat_height(z: float, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    return np.full(np.shape(x), z)
+
+
+def test_thickness_roots_keeps_roots_within_t_max_base_and_rejects_the_rest() -> None:
+    # Rays straight up from z=20 at four points; surfaces at z=25 (root 5),
+    # z=50 (root 30, reached only by widening, so rejected) and z=5000 (no root).
+    mx = np.array([10.0, 20.0, 30.0, 40.0])
+    my = np.zeros(4)
+    mz = np.full(4, 20.0)
+    nx, ny, nz = np.zeros(4), np.zeros(4), np.ones(4)
+    expected = {25.0: 5.0, 50.0: np.nan, 5000.0: np.nan}
+    for z, root in expected.items():
+        roots = thickness_roots(partial(_flat_height, z), mx, my, mz, nx, ny, nz, t_max_base=10.0, upper=True)
+        assert np.allclose(roots, root, equal_nan=True)
+    roots = thickness_roots(partial(_flat_height, 15.0), mx, my, mz, nx, ny, nz, t_max_base=10.0, upper=False)
+    assert np.allclose(roots, -5.0)
+
+
+def _sine_bilayer(L: float, amplitude: float, half: float, diagonal: bool) -> tuple[np.ndarray, np.ndarray]:
+    """Anm (Nx = Ny = 1) of the upper and lower surfaces +-half + amplitude*sin(k*x), or sin(k*(x + y)) if diagonal."""
+    surfaces = []
+    i, j = (1, 1) if diagonal else (1, 0)
+    for offset in (half, -half):
+        anm = np.zeros((3, 3))
+        anm[1, 1] = offset
+        anm[1 + i, 1 + j] = amplitude / 2
+        anm[1 - i, 1 - j] = -amplitude / 2
+        surfaces.append(anm)
+    return surfaces[0], surfaces[1]
+
+
+def _sine_ray_residual(
+    t: float, x0: float, y0: float, z0: float, n: np.ndarray, offset: float, amplitude: float, k: float, diagonal: bool
+) -> float:
+    x, y = x0 + t * n[0], y0 + t * n[1]
+    return z0 + t * n[2] - (offset + amplitude * np.sin(k * (x + y) if diagonal else k * x))
+
+
+def _exact_sine_thickness(
+    X: np.ndarray, Y: np.ndarray, L: float, amplitude: float, half: float, diagonal: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Thickness along the middle surface's normal at each (X, Y), and the x where its upper and lower rays end."""
+    k = 2 * np.pi / L
+    thickness = np.zeros(X.shape)
+    reach = np.zeros((2, *X.shape))
+    for idx in np.ndindex(X.shape):
+        phase = k * (X[idx] + Y[idx]) if diagonal else k * X[idx]
+        slope = amplitude * k * np.cos(phase)
+        n = np.array([-slope, -slope if diagonal else 0.0, 1.0])
+        n /= np.linalg.norm(n)
+        z0 = amplitude * np.sin(phase)
+        args = (X[idx], Y[idx], z0, n, amplitude, k, diagonal)
+        t_upper = brentq(_sine_ray_residual, 0.0, 4 * half, args=(*args[:4], half, *args[4:]), xtol=1e-13)
+        t_lower = brentq(_sine_ray_residual, -4 * half, 0.0, args=(*args[:4], -half, *args[4:]), xtol=1e-13)
+        thickness[idx] = t_upper - t_lower
+        reach[(0, *idx)] = X[idx] + t_upper * n[0]
+        reach[(1, *idx)] = X[idx] + t_lower * n[0]
+    return thickness, reach
+
+
+@pytest.mark.parametrize("diagonal", [False, True])
+def test_thickness_roots_follow_a_sine_bilayer_across_the_box_edges(diagonal: bool) -> None:
+    L, amplitude, half = 300.0, 60.0, 20.0
+    upper_anm, lower_anm = _sine_bilayer(L, amplitude, half, diagonal)
+    surfaces = []
+    for anm in (upper_anm, lower_anm):
+        surface = Fourier_Series_Function(L, L, 1, 1)
         surface.setAnm(anm)
-        heights.append(surface.Z(X, Y))
-    Z1, Z2 = heights
-    Zmid = (Z1 + Z2) / 2
-    dz_dy, dz_dx = periodic_gradient(Zmid, Lx / 29, Ly / 29)
-    N = np.stack((-dz_dx, -dz_dy, np.ones_like(Zmid)), axis=-1)
-    N /= np.linalg.norm(N, axis=-1, keepdims=True)
-    interps = (RectBivariateSpline(Y[:, 0], X[0, :], Z1), RectBivariateSpline(Y[:, 0], X[0, :], Z2))
-    t_max_base = np.nanmax(np.abs(Z1 - Z2)) * 2 * base_scale
-    return X, Y, Zmid, N, interps, Lx, Ly, t_max_base
+        surfaces.append(Fourier_Phasor_Evaluator(surface))
+    x = np.linspace(0, L, 40, endpoint=False)
+    X, Y = np.meshgrid(x, x)
+    z_upper, z_lower = surfaces[0].Z(X, Y), surfaces[1].Z(X, Y)
+    (zx_upper, zy_upper), (zx_lower, zy_lower) = surfaces[0].gradient(X, Y), surfaces[1].gradient(X, Y)
+    normals = np.stack((-(zx_upper + zx_lower) / 2, -(zy_upper + zy_lower) / 2, np.ones_like(X)), axis=-1)
+    normals /= np.linalg.norm(normals, axis=-1, keepdims=True)
+    rays = (X, Y, (z_upper + z_lower) / 2, normals[..., 0], normals[..., 1], normals[..., 2], 4 * half)
+
+    thickness = (
+        thickness_roots(surfaces[0].Z, *rays, upper=True) - thickness_roots(surfaces[1].Z, *rays, upper=False)
+    )
+
+    expected, reach = _exact_sine_thickness(X, Y, L, amplitude, half, diagonal)
+    # Some rays end beyond each side of the box.
+    assert np.any(reach < 0.0) and np.any(reach >= L)
+    assert np.allclose(thickness, expected, rtol=0.0, atol=1e-9)
 
 
-@pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("base_scale", [1.0, 0.3])
-def test_thickness_roots_matches_thickness_root_bit_for_bit(dtype: type, base_scale: float) -> None:
-    # base_scale 0.3 puts many roots past t_max_base, reached only by widening and then rejected.
-    X, Y, Zmid, N, interps, Lx, Ly, t_max_base = _thickness_setup(dtype, base_scale)
+def _sine_sft(L: float, amplitude: float, half: float, theta: float) -> SFT:
+    """One-frame SFT of the axis-aligned sine bilayer, rotated by `theta` as fourier_build's q_mn records it."""
+    upper_anm, lower_anm = _sine_bilayer(L, amplitude, half, diagonal=False)
+    sft = SFT()
+    sft.frame_indices = np.array([0])
+    sft.dimensions = np.array([[L, L, 100.0]])
+    sft.A_mn = np.stack((upper_anm, lower_anm, (upper_anm + lower_anm) / 2))[None]
+    sft.q_mn = np.zeros((1, 2, 3, 3))
+    sft.q_mn[0, 0, 1, 0] = 2 * np.pi / L * np.cos(theta)
+    sft.q_mn[0, 1, 1, 0] = 2 * np.pi / L * np.sin(theta)
+    sft.lambda_x = sft.lambda_y = L / 10
+    return sft
 
-    for interp, upper in zip(interps, (True, False), strict=True):
-        roots = thickness_roots(interp, X, Y, Zmid, N[..., 0], N[..., 1], N[..., 2], Lx, Ly, t_max_base, upper=upper)
-        assert roots.shape == X.shape
-        n_none = 0
-        for i in range(X.shape[0]):
-            for j in range(X.shape[1]):
-                nx, ny, nz = N[i, j]
-                expected = _thickness_root(interp, X[i, j], Y[i, j], Zmid[i, j], nx, ny, nz, Lx, Ly, t_max_base, upper=upper)
-                if expected is None:
-                    n_none += 1
-                    assert np.isnan(roots[i, j])
-                else:
-                    assert np.float64(expected).tobytes() == roots[i, j].tobytes()
-        if base_scale < 1.0:
-            assert 0 < n_none < X.size
+
+@pytest.mark.parametrize("theta", [0.0, 0.4])
+def test_analysis_thickness_of_a_sine_bilayer_is_exact_with_and_without_rotation(tmp_path, theta: float) -> None:
+    # theta 0.0 runs analysis unrotated; with --rotate each output point is the as-fit point rotated_grid maps it to.
+    L, amplitude, half, gridsize = 300.0, 60.0, 20.0, 40
+    sft = _sine_sft(L, amplitude, half, theta)
+    args = argparse.Namespace(out=str(tmp_path), rotate=theta != 0.0, gridsize=gridsize, lambda_x=None, lambda_y=None)
+
+    analysis(None, sft, ("thickness",), args)
+
+    thickness = np.load(tmp_path / "0_thickness.npy") * 10
+    x = np.linspace(0, L, gridsize, endpoint=False)
+    X, Y = np.meshgrid(x, x)
+    X_eval, Y_eval = rotated_grid(X, Y, L / 2, L / 2, theta) if theta else (X, Y)
+    expected, _ = _exact_sine_thickness(X_eval, Y_eval, L, amplitude, half, diagonal=False)
+    if theta:
+        expected = circle_cutter(expected, np.array([L, L]))
+    assert np.array_equal(np.isnan(thickness), np.isnan(expected))
+    assert np.allclose(thickness, expected, rtol=0.0, atol=1e-9, equal_nan=True)

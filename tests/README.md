@@ -9,8 +9,11 @@ pytest
 
 - `test_fourier_core.py` - `Fourier_Series_Function` (representation,
   derivatives, bit-for-bit agreement of `derivatives` with the five
-  separate methods), `Fourier_Point_Evaluator` (bit-for-bit agreement with
-  it) and `get_fourier_modes`.
+  separate methods), `evaluate_surfaces` (bit-for-bit agreement with `Z`
+  and `derivatives` for every surface it evaluates),
+  `Fourier_Phasor_Evaluator` (agreement with `Z`/`Zx`/`Zy` up to Nx=15,
+  periodicity across box shifts), `Fourier_Point_Evaluator` (bit-for-bit
+  agreement with it) and `get_fourier_modes`.
 - `test_fourier_fit.py` - `fit_coefficients`: coefficient recovery,
   regularization, and its underdetermined/low-redundancy/oversampling
   diagnostics.
@@ -33,9 +36,16 @@ pytest
   (`core/leaflet.py`).
 - `test_packing.py` - `median_multiple_threshold`.
 - `test_curvature.py` - `shape_operator_curvatures` (including bit-for-bit
-  agreement with a per-point eig loop in float32 and float64), and `f`/`_thickness_root`
-  (the ray-surface-intersection brentq search behind bilayer thickness),
-  including rejecting a root only found via a widened bracket.
+  agreement with a per-point eig loop in float32 and float64), `f`/`_thickness_root`
+  (the per-point ray-surface-intersection brentq search), including
+  rejecting a root only found via a widened bracket, `brentq_per_point`
+  (bit-for-bit agreement with scipy's `brentq`, including brackets without
+  a sign change, a zero residual at an endpoint and NaN residuals),
+  `thickness_roots` (roots within `t_max_base` kept, roots reached only by
+  widening rejected), and the exact thickness of sinusoidal bilayers whose
+  normal rays cross the periodic box edges, from `thickness_roots` directly
+  (axis-aligned and diagonal waves) and from `analysis` with and without
+  `--rotate`.
 - `test_analyze_rotation.py` - the rotation path in `analyze/analyze.py`.
 - `test_argument_parser.py` - `write_replay_file` and replay-checksum
   verification, `--Remove-TMD` parsing/validation, the

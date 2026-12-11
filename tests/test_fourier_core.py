@@ -1,4 +1,5 @@
-"""Characterization tests for Fourier_Series_Function (representation + evaluation only), evaluate_surfaces and Fourier_Point_Evaluator."""
+"""Characterization tests for Fourier_Series_Function (representation + evaluation only),
+evaluate_surfaces, Fourier_Phasor_Evaluator and Fourier_Point_Evaluator."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ import pytest
 
 from CALM.core.fourier_core import (
     DEFAULT_GRIDSIZE,
+    Fourier_Phasor_Evaluator,
     Fourier_Point_Evaluator,
     Fourier_Series_Function,
     average_coefficients,
@@ -110,7 +112,9 @@ def test_derivatives_match_the_five_separate_methods_bit_for_bit(dtype: type) ->
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize(("n_heights", "n_derivatives"), [(2, 3), (2, 0), (0, 3)])
-def test_evaluate_surfaces_matches_z_and_derivatives_bit_for_bit(dtype: type, n_heights: int, n_derivatives: int) -> None:
+def test_evaluate_surfaces_matches_z_and_derivatives_bit_for_bit(
+    dtype: type, n_heights: int, n_derivatives: int
+) -> None:
     # Three surfaces of one box, as analyze's upper, lower and middle surfaces are.
     rng = np.random.default_rng(5)
     surfaces = []
@@ -133,6 +137,37 @@ def test_evaluate_surfaces_matches_z_and_derivatives_bit_for_bit(dtype: type, n_
         for got, expected in zip(got_five, surface.derivatives(X, Y), strict=True):
             assert got.dtype == expected.dtype
             assert got.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize(("Nx", "Ny"), [(1, 1), (3, 2), (15, 12)])
+def test_phasor_evaluator_agrees_with_fourier_series_function(Nx: int, Ny: int) -> None:
+    rng = np.random.default_rng(Nx)
+    f = Fourier_Series_Function(312.5, 287.25, Nx, Ny)
+    f.setAnm(rng.normal(0.0, 2.0, size=f.Anm.shape))
+    X = rng.uniform(-100.0, 400.0, size=(30, 20))
+    Y = rng.uniform(-100.0, 400.0, size=(30, 20))
+    phasor = Fourier_Phasor_Evaluator(f)
+
+    zx, zy = phasor.gradient(X, Y)
+
+    assert phasor.Z(X, Y).shape == X.shape
+    assert np.allclose(phasor.Z(X, Y), f.Z(X, Y), rtol=0.0, atol=1e-10)
+    assert np.allclose(zx, f.Zx(X, Y), rtol=0.0, atol=1e-10)
+    assert np.allclose(zy, f.Zy(X, Y), rtol=0.0, atol=1e-10)
+
+
+def test_phasor_evaluator_is_periodic_in_the_box() -> None:
+    rng = np.random.default_rng(4)
+    f = Fourier_Series_Function(np.float32(195.21103), np.float32(180.5), 9, 7)
+    f.setAnm(rng.normal(0.0, 2.0, size=f.Anm.shape))
+    phasor = Fourier_Phasor_Evaluator(f)
+    x = rng.uniform(0.0, 195.0, size=500)
+    y = rng.uniform(0.0, 180.0, size=500)
+    Lx, Ly = 2 * np.pi / phasor.q0, 2 * np.pi / phasor.p0
+
+    assert np.allclose(phasor.Z(x + Lx, y - 2 * Ly), phasor.Z(x, y), rtol=0.0, atol=1e-9)
+    for shifted, unshifted in zip(phasor.gradient(x - 3 * Lx, y + Ly), phasor.gradient(x, y), strict=True):
+        assert np.allclose(shifted, unshifted, rtol=0.0, atol=1e-9)
 
 
 def test_average_coefficients() -> None:

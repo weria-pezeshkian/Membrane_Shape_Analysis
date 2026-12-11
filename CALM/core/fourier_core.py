@@ -234,6 +234,58 @@ def evaluate_surfaces(
     return heights, sums
 
 
+def _mode_phasors(angle: np.ndarray, n_modes: int) -> np.ndarray:
+    """exp(1j * m * angle[k]) for m = -n_modes..n_modes, shape (len(angle), 2*n_modes+1)."""
+    base = np.exp(1j * angle)[:, None]
+    positive = np.cumprod(np.repeat(base, n_modes, axis=1), axis=1)
+    return np.concatenate((np.conj(positive[:, ::-1]), np.ones_like(base), positive), axis=1)
+
+
+class Fourier_Phasor_Evaluator:
+    """Z, Zx and Zy of a Fourier_Series_Function at many points (x[k], y[k]).
+
+    With a = q0*i*x and b = p0*j*y, each mode's term splits by angle addition:
+    cos(a+b) + sin(a+b) = cos(a)*(cos(b) + sin(b)) + sin(a)*(cos(b) - sin(b)),
+    so every point costs real matrix-product rows over the modes, with the
+    cos/sin of all multiples of q0*x and p0*y from one complex exponential
+    each. Agrees with Fourier_Series_Function to rounding.
+    """
+
+    def __init__(self, surface: Fourier_Series_Function) -> None:
+        self.q0 = float(surface.q0)
+        self.p0 = float(surface.p0)
+        self.Nx = surface.Nx
+        self.Ny = surface.Ny
+        self.anm_t = np.ascontiguousarray(np.asarray(surface.Anm, dtype=float).T)
+        self.qi = self.q0 * np.arange(-self.Nx, self.Nx + 1)
+        self.pj = self.p0 * np.arange(-self.Ny, self.Ny + 1)
+
+    def _parts(self, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """cos and sin of q0*i*x, and cos(b) + sin(b), cos(b) - sin(b) of b = p0*j*y, per point and mode."""
+        ex = _mode_phasors(self.q0 * np.ravel(np.asarray(x, dtype=float)), self.Nx)
+        ey = _mode_phasors(self.p0 * np.ravel(np.asarray(y, dtype=float)), self.Ny)
+        return ex.real, ex.imag, ey.real + ey.imag, ey.real - ey.imag
+
+    def Z(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """Z at points (x, y), in x's shape."""
+        cos_a, sin_a, plus_b, minus_b = self._parts(x, y)
+        z = np.einsum("ki,ki->k", cos_a, plus_b @ self.anm_t) + np.einsum("ki,ki->k", sin_a, minus_b @ self.anm_t)
+        return z.reshape(np.shape(x))
+
+    def gradient(self, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(Zx, Zy) at points (x, y), in x's shape."""
+        cos_a, sin_a, plus_b, minus_b = self._parts(x, y)
+        u = plus_b @ self.anm_t
+        v = minus_b @ self.anm_t
+        zx = np.einsum("ki,ki->k", cos_a * self.qi, v) - np.einsum("ki,ki->k", sin_a * self.qi, u)
+        zy = (
+            np.einsum("ki,ki->k", cos_a, (minus_b * self.pj) @ self.anm_t)
+            - np.einsum("ki,ki->k", sin_a, (plus_b * self.pj) @ self.anm_t)
+        )
+        shape = np.shape(x)
+        return zx.reshape(shape), zy.reshape(shape)
+
+
 class Fourier_Point_Evaluator:
     """Z, Zx and Zy of a Fourier_Series_Function at one (x, y) point, all modes evaluated in one array operation.
 
